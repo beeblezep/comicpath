@@ -1,13 +1,20 @@
 import { useState, useEffect } from 'react';
 import { EDGE_LABELS, categoryMeta, isCrossover, nodeSeeds, slugify } from '../../lib/model';
 
+// Goodreads has no public API, so this is a search rather than a book page.
+// The writer narrows it: Goodreads matches authors as well as titles.
+function goodreadsUrl(node) {
+  const query = [node.title, node.writer?.replace(/\s*&\s*/g, ' ')].filter(Boolean).join(' ');
+  return `https://www.goodreads.com/search?q=${encodeURIComponent(query)}`;
+}
+
 /**
  * The details drawer: chips (category, path step, seed), cover and synopsis,
  * facts, Read before / Read after (each opens that title), and actions.
  */
 export function TitleDetails({
   node, seeds, chips, before, after, byId, action, readingList, alreadyRead, subject,
-  expandable, expanding, onOpen, onClose, onExpand,
+  expandable, expanding, onOpen, onClose, onExpand, onDebug,
 }) {
   const [refinement, setRefinement] = useState('');
   useEffect(() => { setRefinement(''); }, [node.id]);
@@ -19,6 +26,7 @@ export function TitleDetails({
   const facts = [
     { label: 'Published', value: node.year },
     { label: 'Issues', value: node.issues },
+    { label: 'Writer', value: node.writer },
     { label: node.edition ? 'Edition' : 'Format', value: node.edition || node.format },
     { label: ownSeeds.length > 1 ? 'Seeds' : 'Seed', value: ownSeeds.map((s) => s.name).join(', ') },
   ].filter((f) => f.value);
@@ -68,6 +76,16 @@ export function TitleDetails({
             ))}
           </section>
         )}
+        {node.editions?.length > 0 && (
+          <section className="details-section">
+            <h3>Also published as</h3>
+            {node.editions.map((ed) => (
+              <div key={ed.title} className="details-link-label">
+                {[ed.title, ed.issues, ed.relation === 'part' ? 'collected here' : 'collects this'].filter(Boolean).join(' · ')}
+              </div>
+            ))}
+          </section>
+        )}
         <section className="details-section">
           <h3>Read before</h3>
           {linkList(before, EDGE_LABELS.before, 'Nothing needs to come first.')}
@@ -108,6 +126,9 @@ export function TitleDetails({
         >
           Open title
         </a>
+        <a className="details-btn" href={goodreadsUrl(node)} target="_blank" rel="noreferrer">
+          Goodreads
+        </a>
         <button
           type="button"
           className={`details-btn${isSaved ? ' is-on' : ''}`}
@@ -126,6 +147,9 @@ export function TitleDetails({
         </button>
         {action && (
           <button type="button" className="details-btn is-action" onClick={action.go}>{action.label}</button>
+        )}
+        {onDebug && (
+          <button type="button" className="details-btn" onClick={() => onDebug(node.id)}>Debug</button>
         )}
       </div>
     </aside>

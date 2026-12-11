@@ -35,6 +35,11 @@ function save(state) {
   }));
 }
 
+// What a chat entry keeps of the path once it's done, so it can be viewed or restored later.
+export function snapshot(graph, expandedIds, format) {
+  return { graph, expandedIds: [...expandedIds], format };
+}
+
 export function usePathBuilder() {
   const [state, setState] = useState(() => {
     return load() || {
@@ -73,9 +78,16 @@ export function usePathBuilder() {
     });
   }, []);
 
-  // Replaces the saved path with a freshly fetched one.
-  const start = useCallback((graph) => {
-    const next = { graph, expandedIds: new Set(), format: null };
+  // Replaces the saved path with a freshly fetched one, in the format it was fetched in.
+  const start = useCallback((graph, format = null) => {
+    const next = { graph, expandedIds: new Set(), format: FORMATS.has(format) ? format : null };
+    save(next);
+    setState(next);
+  }, []);
+
+  // Puts back the path as a chat entry left it (see snapshot()).
+  const restore = useCallback((snapshot) => {
+    const next = { graph: snapshot.graph, expandedIds: new Set(snapshot.expandedIds), format: FORMATS.has(snapshot.format) ? snapshot.format : null };
     save(next);
     setState(next);
   }, []);
@@ -99,6 +111,7 @@ export function usePathBuilder() {
     markExpanded,
     setFormat,
     start,
+    restore,
     reset,
   };
 }

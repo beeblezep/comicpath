@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { fetchPath } from './lib/api';
 import { useReadingList } from './hooks/useReadingList';
 import { useAlreadyRead } from './hooks/useAlreadyRead';
-import { usePathBuilder } from './hooks/usePathBuilder';
+import { usePathBuilder, snapshot } from './hooks/usePathBuilder';
 import { usePromptHistory } from './hooks/usePromptHistory';
 import { useIntent } from './hooks/useIntent';
 import { SearchBar } from './components/SearchBar';
@@ -22,7 +22,7 @@ export default function App() {
   const pathBuilder = usePathBuilder();
   const promptHistory = usePromptHistory();
   const { start: startPath } = pathBuilder;
-  const { add: addHistory, update: updateHistory, clear: clearHistory } = promptHistory;
+  const { add: addHistory, update: updateHistory, clear: clearHistory, setCurrentId } = promptHistory;
 
   // The chat entry tracking the current search, and the request being built
   // (so a reply to a cancelled or replaced request is ignored).
@@ -33,12 +33,16 @@ export default function App() {
     buildRef.current = resolved;
     setBuilding(resolved);
     setBuildError(null);
-    updateHistory(searchEntry.current, { status: 'loading', error: null });
+    updateHistory(searchEntry.current, { status: 'loading', error: null, seeds: resolved.seeds, mode: resolved.mode, format: resolved.format });
     try {
-      const { graph } = await fetchPath({ query: resolved.prompt, seeds: resolved.seeds, mode: resolved.mode });
+      const { graph } = await fetchPath({ query: resolved.prompt, seeds: resolved.seeds, mode: resolved.mode, format: resolved.format });
       if (buildRef.current !== resolved) return;
-      startPath(graph);
-      updateHistory(searchEntry.current, { status: 'done', note: graph.note, added: graph.nodes.length });
+      startPath(graph, resolved.format);
+      updateHistory(searchEntry.current, {
+        status: 'done', note: graph.note, added: graph.nodes.length,
+        snapshot: snapshot(graph, [], resolved.format),
+      });
+      setCurrentId(searchEntry.current);
       setBuilding(null);
     } catch (err) {
       if (buildRef.current !== resolved) return;
@@ -46,7 +50,7 @@ export default function App() {
       setBuildError(msg);
       updateHistory(searchEntry.current, { status: 'error', error: msg });
     }
-  }, [startPath, updateHistory]);
+  }, [startPath, updateHistory, setCurrentId]);
   const intent = useIntent(buildPath);
 
   // Mirror the clarifying exchange into the search's chat entry.

@@ -1,13 +1,23 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useMemo } from 'react';
 import { fetchRelatedTitles } from '../lib/api';
 import { mergeExpansion } from '../lib/graphMerge';
 import { detectFormat } from '../lib/formatIntent';
 import { emptyGraph } from '../lib/model';
+import { snapshot } from '../hooks/usePathBuilder';
 import { MetroMap } from './map/MetroMap';
 
 const MONO = "'SF Mono', Menlo, Consolas, monospace";
 
 const PENDING_GRAPH = emptyGraph();
+
+const bannerButtonStyle = (primary) => ({
+  fontFamily: MONO, fontSize: 10, letterSpacing: '0.06em', textTransform: 'uppercase',
+  padding: '4px 8px', whiteSpace: 'nowrap',
+  border: `1px solid ${primary ? 'var(--chat-accent)' : 'var(--chat-border)'}`,
+  background: primary ? 'var(--chat-accent-soft)' : 'transparent',
+  color: primary ? 'var(--chat-accent)' : 'var(--chat-muted)',
+  cursor: 'pointer',
+});
 
 const PLACEHOLDER = {
   resolving: 'Working out what you\'re after…',
@@ -29,6 +39,14 @@ export function PathView({ pathBuilder: pb, readingList, alreadyRead, onReset, h
   // the up-to-date graph instead of the one captured when it started.
   const graphRef = useRef(pb.graph);
   graphRef.current = pb.graph;
+  // Likewise for what an expansion's snapshot records alongside the graph.
+  const pbRef = useRef(pb);
+  pbRef.current = pb;
+
+  // The chat entry whose earlier state is on the canvas instead of the current path, if any.
+  const [previewId, setPreviewId] = useState(null);
+  const preview = !search && previewId ? history.entries.find((e) => e.id === previewId && e.snapshot) : null;
+  const previewExpandedIds = useMemo(() => preview && new Set(preview.snapshot.expandedIds), [preview]);
 
   function showToast(msg) {
     setToast(msg);
@@ -40,15 +58,20 @@ export function PathView({ pathBuilder: pb, readingList, alreadyRead, onReset, h
     setExpandingIds((prev) => new Set([...prev, ...ids]));
     try {
       const existingTitles = graphRef.current.nodes.map((n) => n.title);
-      const { relatedNodes, edges, note } = await fetchRelatedTitles(
+      const { relatedNodes, edges, note, newSeed, request, dropped } = await fetchRelatedTitles(
         nodes.map((n) => n.title), existingTitles, refinementPrompt, format, graphRef.current.seeds,
       );
 
-      const { graph: merged, newNodeIds } = mergeExpansion(graphRef.current, ids, relatedNodes, edges);
+      const { graph: merged, newNodeIds } = mergeExpansion(graphRef.current, ids, relatedNodes, edges, { request, dropped, newSeed });
       graphRef.current = merged;
       pb.setGraph(merged);
       ids.forEach((id) => pb.markExpanded(id));
-      history.update(entryId, { status: 'done', added: newNodeIds.length, note });
+      const { expandedIds, format: pathFormat } = pbRef.current;
+      history.update(entryId, {
+        status: 'done', added: newNodeIds.length, note,
+        snapshot: snapshot(merged, new Set([...expandedIds, ...ids]), pathFormat || format),
+      });
+      history.setCurrentId(entryId);
     } catch (err) {
       const msg = err.message || 'Failed to expand. Try again.';
       history.update(entryId, { status: 'error', error: msg });
@@ -69,6 +92,7 @@ export function PathView({ pathBuilder: pb, readingList, alreadyRead, onReset, h
   const handleExpandMany = useCallback((nodeIds, refinementPrompt, source = 'chat') => {
     const nodes = findNodes(nodeIds);
     if (nodes.length === 0) return;
+    setPreviewId(null);
 
     // A format named in the prompt wins for this request; otherwise use the
     // path's saved preference, and ask in the chat if there isn't one yet.
@@ -125,9 +149,24 @@ export function PathView({ pathBuilder: pb, readingList, alreadyRead, onReset, h
     onReset();
   }, [onReset]);
 
+  // View toggles an entry's earlier state on the canvas; restore makes it the current path.
+  const handleView = useCallback((entryId) => {
+    setPreviewId((prev) => (prev === entryId || entryId === history.currentId ? null : entryId));
+  }, [history.currentId]);
+
+  const handleRestore = useCallback((entryId) => {
+    const entry = history.entries.find((e) => e.id === entryId);
+    if (!entry?.snapshot) return;
+    pb.restore(entry.snapshot);
+    graphRef.current = entry.snapshot.graph;
+    history.setCurrentId(entryId);
+    setPreviewId(null);
+  }, [pb, history]);
+
   const handleStartNew = useCallback(() => {
     pb.reset();
     history.clear();
+    setPreviewId(null);
     setFormatQuestion(null);
     onReset();
   }, [pb, history, onReset]);
@@ -135,15 +174,16 @@ export function PathView({ pathBuilder: pb, readingList, alreadyRead, onReset, h
   return (
     <>
       <MetroMap
-        graph={search ? PENDING_GRAPH : pb.graph}
+        graph={search ? PENDING_GRAPH : preview ? preview.snapshot.graph : pb.graph}
         readingList={readingList}
         alreadyRead={alreadyRead}
         onClose={handleClose}
         onExpand={handleExpand}
         onExpandMany={handleExpandMany}
-        expandedIds={pb.expandedIds}
+        expandedIds={preview ? previewExpandedIds : pb.expandedIds}
         expandingIds={expandingIds}
         history={history.entries}
+        versions={{ currentId: history.currentId, previewId: preview?.id ?? null, onView: handleView, onRestore: handleRestore }}
         format={pb.format}
         onSetFormat={pb.setFormat}
         formatQuestion={formatQuestion}
@@ -155,6 +195,26 @@ export function PathView({ pathBuilder: pb, readingList, alreadyRead, onReset, h
         placeholder={search ? PLACEHOLDER[search.status] : null}
         search={search}
       />
+
+      {preview && (
+        <div style={{
+          position: 'fixed', top: 16, left: '50%', transform: 'translateX(-50%)',
+          display: 'flex', alignItems: 'center', gap: 14,
+          padding: '8px 14px',
+          background: 'var(--chat-bg)',
+          border: '1px solid var(--chat-accent)',
+          color: 'var(--chat-text)',
+          fontFamily: MONO, fontSize: 11,
+          zIndex: 120,
+          maxWidth: 'calc(100vw - 32px)', boxSizing: 'border-box',
+        }}>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            Viewing an earlier state{preview.prompt ? ` — after “${preview.prompt}”` : ''}
+          </span>
+          <button onClick={() => handleRestore(preview.id)} style={bannerButtonStyle(true)}>Restore</button>
+          <button onClick={() => setPreviewId(null)} style={bannerButtonStyle(false)}>Back to current</button>
+        </div>
+      )}
 
       {/* Toast overlay */}
       {toast && (

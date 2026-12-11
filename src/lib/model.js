@@ -6,13 +6,14 @@
 // another version is discarded rather than migrated.
 export const GRAPH_VERSION = 4;
 
-export const CATEGORIES = ['essential', 'optional', 'skip'];
+export const CATEGORIES = ['essential', 'recommended', 'optional', 'skip'];
 
 // Hex values (not CSS vars) because SVG presentation attributes can't read vars.
 export const CATEGORY_META = {
-  essential: { label: 'Essential', desc: 'Must read — canon for this path', color: '#7c5cfc' },
-  optional:  { label: 'Optional',  desc: 'Might read — worth reading, alternate or Elseworlds', color: '#e8a33d' },
-  skip:      { label: 'Skip',      desc: 'Not needed — safe to pass on', color: '#7c7c8a' },
+  essential:   { label: 'Essential',   desc: 'Must read — the main story needs it', color: '#7c5cfc' },
+  recommended: { label: 'Recommended', desc: 'Should read — a strong arc the main story can do without', color: '#2a9d8f' },
+  optional:    { label: 'Optional',    desc: 'Might read — standalone, alternate or Elseworlds', color: '#e8a33d' },
+  skip:        { label: 'Skip',        desc: 'Not needed — safe to pass on', color: '#7c7c8a' },
 };
 
 // Old tier names the model may still produce.
@@ -21,13 +22,17 @@ const LEGACY_CATEGORY = {
   secondary: 'optional',
   elseworld: 'optional',
   elseworlds: 'optional',
-  recommended: 'optional',
 };
 
 export function normalizeCategory(value, fallback = 'optional') {
   const v = String(value || '').toLowerCase().trim();
   if (CATEGORIES.includes(v)) return v;
   return LEGACY_CATEGORY[v] || fallback;
+}
+
+// Titles a path can hold without drawing them: the reader adds them with +.
+export function isAddOn(category) {
+  return category === 'recommended' || category === 'optional' || category === 'skip';
 }
 
 export function categoryMeta(category) {
@@ -62,8 +67,8 @@ export function emptyGraph() {
 // Reading paths are lettered A, B, C… in seed order.
 export const PATH_IDS = ['A', 'B', 'C', 'D'];
 
-// Orders ids so each list keeps its own order, then by any edge between titles
-// the lists don't already order, then by year.
+// Orders ids so each list keeps its own order, then by any model edge between
+// titles the lists don't already order, then by year.
 export function readingOrder(ids, nodes, edges, lists = []) {
   const inSet = new Set(ids);
   const year = new Map(nodes.map((n, i) => [n.id, (parseInt(n.year, 10) || 9999) * 1000 + i]));
@@ -75,6 +80,9 @@ export function readingOrder(ids, nodes, edges, lists = []) {
     if (i > 0) link(list[i - 1], id);
   }));
   for (const e of edges) {
+    // Edges we add only keep a title from floating free; they say nothing
+    // about which is read first.
+    if (e.trace?.origin && e.trace.origin !== 'model') continue;
     if (listOf.has(e.source) && listOf.get(e.source) === listOf.get(e.target)) continue;
     link(e.source, e.target);
   }
@@ -97,7 +105,7 @@ export function pathSeedId(path, byId, seeds) {
   return (seeds || []).reduce((best, s) => ((count.get(s.id) || 0) > (count.get(best) || 0) ? s.id : best), seeds?.[0]?.id);
 }
 
-function defaultPathName(seed) {
+export function defaultPathName(seed) {
   return seed.type === 'arc' ? seed.name : `${seed.name} essentials`;
 }
 
@@ -106,14 +114,15 @@ function defaultPathName(seed) {
  * essential titles in reading order. candidates are the model's paths as
  * { name, seed, nodeIds }; any that are for the same seed are merged, so one
  * story never splits into two paths. A seed with essential titles but no
- * candidate gets a path through them, and an essential title left off every
- * path joins each of its seeds' paths. Anchors and skip titles never sit on a path.
+ * candidate gets a path through them, and any title left off every path joins
+ * each of its seeds' paths, so + can add it; an add-on connected to nothing on
+ * the path goes at the end. Anchors never sit on a path.
  */
 export function seedPaths(candidates, nodes, edges, seeds) {
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const seedByName = new Map((seeds || []).map((s) => [normalizeTitle(s.name), s.id]));
-  const onPath = (id) => byId.has(id) && !byId.get(id).anchor && byId.get(id).category !== 'skip';
-  const lists = new Map((seeds || []).map((s) => [s.id, { names: [], lists: [] }]));
+  const onPath = (id) => byId.has(id) && !byId.get(id).anchor;
+  const lists = new Map((seeds || []).map((s) => [s.id, { names: [], lists: [], joined: [] }]));
   for (const c of candidates) {
     const ids = [...new Set(c.nodeIds)].filter(onPath);
     if (ids.length === 0) continue;
@@ -123,23 +132,29 @@ export function seedPaths(candidates, nodes, edges, seeds) {
     if (c.name) lists.get(seedId).names.push(String(c.name));
   }
 
-  const essential = nodes.filter((n) => onPath(n.id) && n.category === 'essential');
   const listed = new Set([...lists.values()].flatMap((l) => l.lists.flat()));
-  for (const n of essential) {
-    if (listed.has(n.id)) continue;
-    for (const sid of n.seedIds || []) lists.get(sid)?.lists.push([n.id]);
+  for (const n of nodes) {
+    if (!onPath(n.id) || listed.has(n.id)) continue;
+    for (const sid of n.seedIds || []) {
+      lists.get(sid)?.lists.push([n.id]);
+      lists.get(sid)?.joined.push(n.id);
+    }
   }
 
   const paths = [];
   for (const seed of seeds || []) {
-    const { names, lists: seedLists } = lists.get(seed.id);
+    const { names, lists: seedLists, joined } = lists.get(seed.id);
     const ids = [...new Set(seedLists.flat())];
     if (!ids.some((id) => byId.get(id).category === 'essential') || paths.length === PATH_IDS.length) continue;
+    const linked = (id) => edges.some((e) => (e.source === id && ids.includes(e.target)) || (e.target === id && ids.includes(e.source)));
+    const loose = joined.filter((id) => isAddOn(byId.get(id).category) && !linked(id));
+    const order = readingOrder(ids, nodes, edges, seedLists);
     paths.push({
       id: PATH_IDS[paths.length],
       seedId: seed.id,
       name: names[0] || defaultPathName(seed),
-      nodeIds: readingOrder(ids, nodes, edges, seedLists),
+      nodeIds: [...order.filter((id) => !loose.includes(id)), ...order.filter((id) => loose.includes(id))],
+      trace: { lists: seedLists, joined, loose },
     });
   }
   return paths;
@@ -157,8 +172,29 @@ export function orientEdges(edges, paths) {
     if (e.type === 'prequel') return e;
     const path = (paths || []).find((p) => p.nodeIds.includes(e.source) && p.nodeIds.includes(e.target));
     if (!path || path.nodeIds.indexOf(e.target) > path.nodeIds.indexOf(e.source)) return e;
-    return { ...e, source: e.target, target: e.source };
+    return { ...e, source: e.target, target: e.source, trace: { ...e.trace, flips: [...(e.trace?.flips || []), path.id] } };
   });
+}
+
+// A path's main line runs through its essential titles only, so two that are
+// read one after the other may have only add-ons between them in the edges
+// (Death in the Family → Hush → Under the Hood). Link each such pair directly,
+// so every stretch of the line has a connection behind it.
+export function linkPathSteps(paths, nodes, edges) {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const keys = new Set(edges.flatMap((e) => [`${e.source}->${e.target}`, `${e.target}->${e.source}`]));
+  const out = [...edges];
+  for (const p of paths || []) {
+    const line = p.nodeIds.filter((id) => byId.get(id)?.category === 'essential');
+    for (let i = 1; i < line.length; i++) {
+      const [source, target] = [line[i - 1], line[i]];
+      if (keys.has(`${source}->${target}`)) continue;
+      keys.add(`${source}->${target}`);
+      keys.add(`${target}->${source}`);
+      out.push({ source, target, type: 'leads-to', kind: edgeKind('leads-to'), label: '', trace: { origin: 'path-link', path: p.id } });
+    }
+  }
+  return out;
 }
 
 // A prequel is published after the story it is set before, so a path in
@@ -166,6 +202,7 @@ export function orientEdges(edges, paths) {
 export function placePrequels(paths, edges) {
   return paths.map((p) => {
     const ids = [...p.nodeIds];
+    const moved = [];
     for (const e of edges) {
       if (e.type !== 'prequel') continue;
       const from = ids.indexOf(e.source);
@@ -173,17 +210,22 @@ export function placePrequels(paths, edges) {
       if (from < 0 || to < 0 || from < to) continue;
       ids.splice(from, 1);
       ids.splice(to, 0, e.source);
+      moved.push({ id: e.source, before: e.target });
     }
-    return { ...p, nodeIds: ids };
+    if (moved.length === 0) return { ...p, nodeIds: ids };
+    return { ...p, nodeIds: ids, trace: { ...p.trace, moved: [...(p.trace?.moved || []), ...moved] } };
   });
 }
 
 // A prequel is optional reading: the story it leads into stands on its own.
 export function demotePrequels(nodes, edges) {
-  const prequels = new Set(edges.filter((e) => e.type === 'prequel').map((e) => e.source));
-  return nodes.map((n) => (prequels.has(n.id) && !n.isSeed && n.category === 'essential'
-    ? { ...n, category: 'optional' }
-    : n));
+  const prequels = edges.filter((e) => e.type === 'prequel');
+  return nodes.map((n) => {
+    const of = prequels.filter((e) => e.source === n.id).map((e) => e.target);
+    return of.length > 0 && !n.isSeed && (n.category === 'essential' || n.category === 'recommended')
+      ? { ...n, category: 'optional', trace: { ...n.trace, demotedBy: of, demotedFrom: n.category } }
+      : n;
+  });
 }
 
 export function seedNodeIds(graph) {
@@ -220,23 +262,23 @@ export function linkSeeds(nodes, edges) {
   const anchorOf = new Map(nodes.filter((n) => n.isSeed).map((n) => [n.seedIds[0], n.id]));
   const keys = new Set(edges.flatMap((e) => [`${e.source}->${e.target}`, `${e.target}->${e.source}`]));
   const out = [...edges];
-  const add = (source, target) => {
+  const add = (source, target, origin) => {
     if (!source || !target || source === target || keys.has(`${source}->${target}`)) return;
     keys.add(`${source}->${target}`);
     keys.add(`${target}->${source}`);
-    out.push({ source, target, type: 'crossover', kind: edgeKind('crossover'), label: '' });
+    out.push({ source, target, type: 'crossover', kind: edgeKind('crossover'), label: '', trace: { origin } });
   };
 
   for (const n of nodes) {
     if (!isCrossover(n)) continue;
-    for (const sid of n.seedIds) add(anchorOf.get(sid), n.id);
+    for (const sid of n.seedIds) add(anchorOf.get(sid), n.id, 'crossover-link');
   }
 
   const linked = new Set(out.flatMap((e) => [e.source, e.target]));
   for (const [sid, anchorId] of anchorOf) {
     if (linked.has(anchorId)) continue;
     const first = nodes.find((n) => !n.isSeed && n.seedIds?.includes(sid));
-    if (first) add(anchorId, first.id);
+    if (first) add(anchorId, first.id, 'seed-link');
   }
   return out;
 }

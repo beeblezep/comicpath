@@ -3,10 +3,11 @@
    ============================================================ */
 
 import { searchComicVineSmartly, searchVolumes, searchStoryArcs, getVolumeIssues } from './comicvine.js';
-import { FORMAT_WORDS } from './formatIntent.js';
+import { FORMAT_WORDS, detectFormat } from './formatIntent.js';
 import {
-  GRAPH_VERSION, EDGE_TYPES, demotePrequels, edgeKind, linkSeeds, orientEdges, placePrequels, normalizeCategory, normalizeSeedType, normalizeTitle, resolveSeedIds, seedPaths,
+  GRAPH_VERSION, EDGE_TYPES, demotePrequels, edgeKind, linkPathSteps, linkSeeds, orientEdges, placePrequels, normalizeCategory, normalizeSeedType, normalizeTitle, resolveSeedIds, seedPaths,
 } from './model.js';
+import { collectedEditions, foldEditions } from './editions.js';
 
 const CLAUDE_URL = '/api/claude';
 const GROQ_URL = '/api/groq/openai/v1/chat/completions';
@@ -63,17 +64,36 @@ CONTINUITY RULES:
 - If an alternate is explicitly requested, treat it as primary; don't mix continuities.
 `;
 
-const CATEGORY_RULE = '- category: essential = must read, canon for this path; optional = worth reading, alternate or Elseworlds; skip = not needed, safe to pass on.';
+const NODE_MIX_RULE = '- Across nodes: 4-6 essential, 2-4 recommended, 3-6 optional (including 2-3 alternate-continuity or Elseworlds stories), 2-3 skip.';
+
+const CATEGORY_WHY_RULE = '- categoryWhy: one short clause on why this title got its category on this path, not what the story is about.';
+
+const EDGE_WHY_RULE = '- An edge\'s "why": one short clause on why the source is read before the target.';
+
+const CATEGORY_RULE = '- category: essential = must read, the main story makes no sense without it; recommended = the main story can be followed without it, but it is a strong arc or adds to it directly; optional = standalone, anthology, alternate or Elseworlds; skip = not needed, safe to pass on.';
 
 const SEED_RULE = `- seeds: what the reader is reading about. Usually exactly one. type is "character" for one character, "group" for a team or for characters read together (list them in "members"), "arc" for a story arc, event or series.
 - A group seed covers titles where its members appear together. Separate seeds cover titles for each one individually, plus crossovers where they appear together.
 - Each node's "seeds" lists the names of the seeds it features (exactly as written in "seeds"). A crossover lists every seed it involves.`;
 
-const PATH_RULE = `- paths: exactly one reading path per seed, in the same order as "seeds"; "seed" names it exactly as written in "seeds". A path is where to start with that seed and what to read next: its first title is the best starting point, then the seed's essential titles in reading order (exact titles). "name" says what it is for, e.g. "Batman essentials" or "Absolute Power". Never split one run or story into several paths. A crossover goes on the path of each seed it involves. Put optional titles in a path only at the point they would be read (the reader chooses whether to add them). Never put skip titles in a path. Every essential title should be on a path.`;
+const PATH_RULE = `- paths: exactly one reading path per seed, in the same order as "seeds"; "seed" names it exactly as written in "seeds". A path is where to start with that seed and what to read next: its first title is the best starting point, then the seed's essential titles in reading order (exact titles). "name" says what it is for, e.g. "Batman essentials" or "Absolute Power". Never split one run or story into several paths. A crossover goes on the path of each seed it involves. Put every recommended title in a path at the point it would be read, and optional titles only where they fit (the reader chooses whether to add either). Never put skip titles in a path. Every essential title should be on a path.`;
 
 const EDGE_DIRECTION_RULE = '- sourceTitle is always read before targetTitle, whatever the type: for branches-from the source is the original story and the target the spin-off; for prerequisite the source is the required background.';
 
 const PREQUEL_RULE = '- Reading order is story order. A prequel published after a story but set before it is read before it: link it with a "prequel" edge from the prequel to that story, put it before that story in any path, and make it optional.';
+
+const WRITER_RULE = '- writer: the credited writer, or the main writers joined with " & " (at most two). Leave it empty rather than guess.';
+
+const COLLECTED_INTRO ='The reader reads collected editions, so every title you suggest must be a collected edition.';
+
+const FORMAT_RULES = {
+  collected: `- Return collected editions, not individual stories: each title is ONE real published trade paperback, hardcover, omnibus, or compendium. "title" is the edition's published title, "issues" is the full range it collects, "edition" is its format, and "collects" lists each run of issues inside it with the story it belongs to.
+- One edition per story: pick the most widely available English-language edition, and never return two editions that collect the same issues.
+- Never return an edition together with smaller editions whose issues it contains (an omnibus and the volumes inside it, or a collection and the two volumes it combines): return whichever one fits the path.
+`,
+  issues: `- Return stories, not editions: never return collected, reprint, deluxe/"Absolute Edition" hardcover, or foreign-language editions as separate titles.
+`,
+};
 
 const MODE_INSTRUCTIONS = {
   full: '10-15 nodes spanning the publication history from origin to present. Use "leads-to" edges for the main reading order; a later-published prequel gets a "prequel" edge instead. Branch off with "branches-from" for optional side stories, "crossover" for event tie-ins. Weight the most iconic stories 4-5, moderate ones 3, minor tie-ins 1-2.',
@@ -133,16 +153,20 @@ IMPORTANT: Use your knowledge of this title's continuity to recommend real title
   return contextBlock;
 }
 
-function buildPrompt(query, cvDatas, mode = 'full', seeds = []) {
+function buildPrompt(query, cvDatas, mode = 'full', seeds = [], format = 'issues') {
+  const collected = format === 'collected';
   const contextBlock = cvDatas.map(buildCvBlock).join('');
   const seedBlock = seeds.length
     ? `\nThe request has been resolved to these seeds. Use exactly these in "seeds" (same names, types and members):\n${seeds.map((s) => `- ${s.name} (${s.type}${s.members?.length ? `: ${s.members.join(', ')}` : ''})`).join('\n')}\n`
     : '';
+  const formatFields = collected
+    ? '"edition": "Trade Paperback | Hardcover | Omnibus | Compendium", "collects": [{ "issues": "Batman #404-407", "story": "Year One" }]'
+    : '"format": "Single Issues"';
 
   return `You are ComicPath, an expert comic book guide for new and returning readers.
 
 A reader searched for: "${query}"
-${seedBlock}${contextBlock}
+${collected ? `${COLLECTED_INTRO}\n` : ''}${seedBlock}${contextBlock}
 ${DISAMBIGUATION_RULES}
 Return ONLY a JSON object — no markdown, no preamble, no trailing text.
 
@@ -151,8 +175,8 @@ Structure:
   "character": { "name": "", "initials": "XX", "publisher": "", "firstAppearance": "YYYY", "description": "2-3 sentences.", "tags": [] },
   "seeds": [{ "name": "Batman", "type": "character | group | arc", "members": [] }],
   "aiNote": "1-2 sentence tip.",
-  "nodes": [{ "title": "", "year": "YYYY or YYYY-YYYY", "format": "Trade Paperback|Omnibus|Single Issues", "issues": "e.g. Batman #404-407", "why": "One sentence on why this matters.", "category": "essential | optional | skip", "seeds": ["Batman"], "weight": 3, "tags": [], "issueList": [{"num":"1","name":"","note":""}] }],
-  "edges": [{ "sourceTitle": "exact title of one node", "targetTitle": "exact title of another node", "type": "leads-to | prerequisite | branches-from | crossover | prequel", "label": "optional short label" }],
+  "nodes": [{ "title": "", "year": "YYYY or YYYY-YYYY", ${formatFields}, "issues": "e.g. Batman #404-407", "writer": "Frank Miller", "why": "One sentence on why this matters.", "category": "essential | recommended | optional | skip", "seeds": ["Batman"], "categoryWhy": "", "weight": 3, "tags": [], "issueList": [{"num":"1","name":"","note":""}] }],
+  "edges": [{ "sourceTitle": "exact title of one node", "targetTitle": "exact title of another node", "type": "leads-to | prerequisite | branches-from | crossover | prequel", "label": "optional short label", "why": "" }],
   "paths": [{ "seed": "Batman", "name": "Batman essentials", "titles": ["exact title", "exact title"] }],
   "pathNote": "One sentence tip about this reading path."
 }
@@ -161,12 +185,15 @@ Rules:
 - "character" describes what the reader searched for (a character, team or title).
 ${SEED_RULE}
 - nodes: ${MODE_INSTRUCTIONS[mode] || MODE_INSTRUCTIONS.full}
-- Across nodes: 4-6 essential, 3-6 optional (including 2-3 alternate-continuity or Elseworlds stories), 2-3 skip.
-${CATEGORY_RULE}
+${NODE_MIX_RULE}
+${FORMAT_RULES[format] || FORMAT_RULES.issues}${CATEGORY_RULE}
+${CATEGORY_WHY_RULE}
+${WRITER_RULE}
 - issueList (3-4 issues) for the top 2 essential nodes only.
 - weight: 1-5 (5 = most important).
 - Edges connect nodes by exact title. Edge types: leads-to (reading order), prerequisite (required background), branches-from (spin-off/side story), crossover (event tie-in), prequel (set before a story published earlier). Skip nodes need no edges.
 ${EDGE_DIRECTION_RULE}
+${EDGE_WHY_RULE}
 ${PREQUEL_RULE}
 ${PATH_RULE}
 - Never use "Unknown" — always provide real values.`;
@@ -187,14 +214,14 @@ function parseJson(text) {
   }
 }
 
-function parseResponse(text, mode, seeds) {
+function parseResponse(text, mode, seeds, query, format) {
   const data = parseJson(text);
   // Resolved seeds are authoritative; the model only echoes them.
   if (seeds?.length) data.seeds = seeds;
-  return validateResponse(data, mode);
+  return validateResponse(data, mode, query, format);
 }
 
-function validateResponse(data, mode) {
+function validateResponse(data, mode, query, format) {
   if (!data.character?.name || data.character.name.toLowerCase() === 'unknown') {
     throw new Error('Invalid response: missing character name');
   }
@@ -205,7 +232,7 @@ function validateResponse(data, mode) {
     data.character.firstAppearance = null;
   }
 
-  const graph = validateGraph(data, data.character.name, mode);
+  const graph = validateGraph(data, data.character.name, mode, query, format);
   if (!graph.nodes.some((n) => n.category === 'essential' && !n.anchor)) {
     throw new Error('Invalid response: no essential stories returned');
   }
@@ -229,18 +256,21 @@ function normalizeSeeds(rawSeeds, fallbackName) {
   }));
 }
 
-function normalizeNode(n, id, seeds) {
+function normalizeNode(n, id, seeds, format) {
   return {
     id,
     title: n.title || 'Untitled',
     year: n.year ? String(n.year) : '',
     issues: n.issues || '',
+    writer: typeof n.writer === 'string' ? n.writer.trim() : '',
     why: n.why || '',
     category: normalizeCategory(n.category ?? n.tier),
     seedIds: resolveSeedIds(n.seeds, seeds),
+    trace: { request: 0, modelCategory: n.category ?? n.tier ?? null, categoryWhy: n.categoryWhy || '' },
     weight: Math.min(5, Math.max(1, Number(n.weight) || 3)),
     tags: Array.isArray(n.tags) ? n.tags : [],
     ...(n.format ? { format: n.format } : {}),
+    ...(format === 'collected' ? parseEdition(n) : {}),
     ...(Array.isArray(n.issueList) && n.issueList.length > 0 ? { issueList: n.issueList } : {}),
   };
 }
@@ -248,8 +278,12 @@ function normalizeNode(n, id, seeds) {
 // Builds a v2 graph from a guide response: one anchor node per seed (reusing a
 // node whose title is the seed, e.g. a story-arc seed), categorized nodes, and
 // title-based edges resolved to ids. Nodes left without edges hang off their seed.
-function validateGraph(data, fallbackName, mode) {
+function validateGraph(data, fallbackName, mode, query, format) {
   const seeds = normalizeSeeds(data.seeds, fallbackName);
+  const dropped = [
+    ...(data.nodes || []).slice(20).map((n) => ({ kind: 'title', text: n?.title, reason: 'Past the limit of 20 titles' })),
+    ...(data.edges || []).slice(40).map((e) => ({ kind: 'connection', text: `${e?.sourceTitle} → ${e?.targetTitle}`, reason: 'Past the limit of 40 connections' })),
+  ];
 
   let idCounter = 1;
   const nodes = [];
@@ -257,8 +291,11 @@ function validateGraph(data, fallbackName, mode) {
   for (const raw of (data.nodes || []).slice(0, 20)) {
     if (!raw?.title || raw.title.toLowerCase() === 'unknown') continue;
     const key = normalizeTitle(raw.title);
-    if (titleToId.has(key)) continue;
-    const node = normalizeNode(raw, `n${idCounter++}`, seeds);
+    if (titleToId.has(key)) {
+      dropped.push({ kind: 'title', text: raw.title, reason: 'Same title as an earlier one in the response' });
+      continue;
+    }
+    const node = normalizeNode(raw, `n${idCounter++}`, seeds, format);
     titleToId.set(key, node.id);
     nodes.push(node);
   }
@@ -282,21 +319,46 @@ function validateGraph(data, fallbackName, mode) {
       tags: ['seed'],
       isSeed: true,
       anchor: true,
+      trace: { request: 0, synthetic: true },
     };
     titleToId.set(normalizeTitle(seed.name), anchor.id);
     nodes.unshift(anchor);
   }
+
+  // An edition whose issues are all in another one here is read in that one,
+  // so its title (in edges and paths) now means the edition kept.
+  const into = collectedEditions(nodes);
+  const editionOf = new Map(nodes.filter((n) => into.has(n.id)).map((n) => [normalizeTitle(n.title), n.title]));
+  const folded = foldEditions(nodes, into);
+  nodes.splice(0, nodes.length, ...folded.nodes);
+  dropped.push(...folded.dropped);
+  for (const [key, id] of titleToId) if (into.has(id)) titleToId.set(key, into.get(id));
 
   const edges = [];
   const edgeKeys = new Set();
   for (const e of (data.edges || []).slice(0, 40)) {
     const source = titleToId.get(normalizeTitle(e.sourceTitle));
     const target = titleToId.get(normalizeTitle(e.targetTitle));
-    if (!source || !target || source === target) continue;
-    if (edgeKeys.has(`${source}->${target}`) || edgeKeys.has(`${target}->${source}`)) continue;
+    const text = `${e.sourceTitle} → ${e.targetTitle}`;
+    const editions = [e.sourceTitle, e.targetTitle].map((t) => editionOf.get(normalizeTitle(t))).filter(Boolean);
+    if (!source || !target || source === target) {
+      const self = editions.length > 0 ? 'Both titles are now one collected edition' : 'Links a title to itself';
+      dropped.push({ kind: 'connection', text, reason: source && target ? self : 'A title in it matches no returned title' });
+      continue;
+    }
+    if (edgeKeys.has(`${source}->${target}`) || edgeKeys.has(`${target}->${source}`)) {
+      dropped.push({ kind: 'connection', text, reason: 'These titles are already connected' });
+      continue;
+    }
     edgeKeys.add(`${source}->${target}`);
     const type = EDGE_TYPES.includes(e.type) ? e.type : 'leads-to';
-    edges.push({ source, target, type, kind: edgeKind(type), label: e.label || '' });
+    edges.push({
+      source, target, type, kind: edgeKind(type), label: e.label || '',
+      trace: {
+        origin: 'model', request: 0, modelSource: e.sourceTitle, modelTarget: e.targetTitle, modelType: e.type ?? null, why: e.why || '',
+        ...(editions.length > 0 ? { editions } : {}),
+      },
+    });
   }
 
   const linkedEdges = linkSeeds(nodes, edges);
@@ -305,32 +367,47 @@ function validateGraph(data, fallbackName, mode) {
     if (n.isSeed || connected.has(n.id)) continue;
     const seedNode = nodes.find((s) => s.isSeed && s.seedIds[0] === n.seedIds[0]);
     if (!seedNode) continue;
-    linkedEdges.push({ source: seedNode.id, target: n.id, type: 'branches-from', kind: 'enh', label: '' });
+    linkedEdges.push({ source: seedNode.id, target: n.id, type: 'branches-from', kind: 'enh', label: '', trace: { origin: 'orphan-link' } });
   }
 
   const readNodes = demotePrequels(nodes, linkedEdges);
-  const paths = placePrequels(normalizePaths(data.paths, readNodes, titleToId, linkedEdges, seeds), linkedEdges);
+  const candidates = pathCandidates(data.paths, titleToId, dropped);
+  const paths = placePrequels(seedPaths(candidates, readNodes, linkedEdges, seeds), linkedEdges);
+  const pathEdges = linkPathSteps(paths, readNodes, linkedEdges);
   return {
     v: GRAPH_VERSION,
     id: Date.now().toString(36),
     seeds,
     nodes: readNodes,
-    edges: orientEdges(linkedEdges, paths),
+    edges: orientEdges(pathEdges, paths),
     paths,
     pathNote: data.pathNote || '',
     mode: MODE_INSTRUCTIONS[mode] ? mode : 'full',
+    trace: {
+      requests: [{ kind: 'search', query: query || '', mode, format, rules:[NODE_MIX_RULE, CATEGORY_RULE, DISAMBIGUATION_RULES.trim()] }],
+      candidates,
+      dropped,
+    },
   };
 }
 
-// Resolves the model's reading paths (titles) to node ids, then keeps one
-// path per seed (see seedPaths).
-function normalizePaths(rawPaths, nodes, titleToId, edges, seeds) {
-  const candidates = (Array.isArray(rawPaths) ? rawPaths : []).map((raw) => ({
-    name: raw?.name,
-    seed: raw?.seed,
-    nodeIds: (raw?.titles || []).map((t) => titleToId.get(normalizeTitle(t))).filter(Boolean),
-  }));
-  return seedPaths(candidates, nodes, edges, seeds);
+// Resolves the model's reading paths (titles) to node ids; seedPaths then
+// keeps one path per seed.
+function pathCandidates(rawPaths, titleToId, dropped) {
+  return (Array.isArray(rawPaths) ? rawPaths : []).map((raw) => {
+    const titles = raw?.titles || [];
+    for (const t of titles) {
+      if (!titleToId.has(normalizeTitle(t))) dropped.push({ kind: 'path title', text: t, reason: `Listed on "${raw?.name}" but matches no returned title` });
+    }
+    // Two volumes folded into one collection name it twice: it is read where
+    // the last of them was.
+    const ids = titles.map((t) => titleToId.get(normalizeTitle(t))).filter(Boolean);
+    return {
+      name: raw?.name,
+      seed: raw?.seed,
+      nodeIds: ids.filter((id, i) => ids.lastIndexOf(id) === i),
+    };
+  });
 }
 
 /* ── Related-titles prompt for path builder ──────────────── */
@@ -430,27 +507,33 @@ ${collected
     : multi
       ? `Given these comic titles: ${quoted}, suggest 4-8 related titles a reader should know about that are relevant to them. Include direct prequels, sequels, crossovers, and thematically connected stories.`
       : `Given the comic title ${quoted}, suggest 4-8 related titles a reader should know about. Include direct prequels, sequels, crossovers, and thematically connected stories.`;
-  const intro = collected
-    ? `${baseIntro}\nThe reader reads collected editions, so every title you suggest must be a collected edition.`
-    : baseIntro;
+  const intro = collected ? `${baseIntro}\n${COLLECTED_INTRO}` : baseIntro;
   // Applies with or without a request, so it lives in the shared rules.
-  const formatRule = collected
-    ? `- Return collected editions, not individual stories: each title is ONE real published trade paperback, hardcover, omnibus, or compendium. "title" is the edition's published title, "issues" is the full range it collects, "edition" is its format, and "collects" lists each run of issues inside it with the story it belongs to.
-- One edition per story: pick the most widely available English-language edition, and never return two editions that collect the same issues.
-`
-    : `- Return stories, not editions: never return collected, reprint, deluxe/"Absolute Edition" hardcover, or foreign-language editions as separate titles.
-`;
+  const formatRule = FORMAT_RULES[format] || FORMAT_RULES.issues;
   const editionFields = collected
     ? `,
       "edition": "Trade Paperback | Hardcover | Omnibus | Compendium",
       "collects": [{ "issues": "Batman #404-407", "story": "Year One" }]`
     : '';
   const countRule = refinementPrompt
-    ? '- Up to 8 titles, all matching the reader\'s request. Categorize each as essential, optional, or skip.'
-    : '- 4-8 related titles. Categorize each as essential, optional, or skip.';
+    ? '- Up to 8 titles, all matching the reader\'s request. Categorize each as essential, recommended, optional, or skip.'
+    : '- 4-8 related titles. Categorize each as essential, recommended, optional, or skip.';
+  // A request about someone no seed covers (standalone Batman stories on an
+  // Absolute Power path) starts a seed of its own rather than hanging off the expanded title.
+  const canAddSeed = Boolean(refinementPrompt) && seeds.length > 0;
+  const newSeedExcept = canAddSeed ? ' Titles of a new seed are the exception (see "newSeed").' : '';
   const edgeRule = multi
-    ? `- Edges should connect each related title to one or more of ${quoted} (use their exact titles). Also include edges between related titles where relationships exist.`
-    : `- Edges should connect ${quoted} to the related titles. Also include edges between related titles where relationships exist.`;
+    ? `- Edges should connect each related title to one or more of ${quoted} (use their exact titles). Also include edges between related titles where relationships exist.${newSeedExcept}`
+    : `- Edges should connect ${quoted} to the related titles. Also include edges between related titles where relationships exist.${newSeedExcept}`;
+  const newSeedField = canAddSeed
+    ? '  "newSeed": { "name": "Batman", "type": "character | group | arc", "members": [] },\n'
+    : '';
+  const newSeedRule = canAddSeed
+    ? `- "newSeed": only when the request is about a character, team or story that none of the seeds above covers (e.g. standalone Batman stories asked for on an Absolute Power path). Name it, and list it in "seeds" for every title that features it; a title that also belongs to a seed above lists both. If the request is about a seed above, leave "newSeed" out.
+- Titles of a new seed connect to each other in reading order, and to a title already on the path only where the two are genuinely read together. Never connect them to ${quoted} just so they hang off it.
+- A new seed gets a reading path of its own, so categorize its titles for reading that seed on its own, never against ${quoted}: essential = where a reader new to it should start and its must-reads (2-4 titles), recommended = strong next reads (1-3), optional = alternate-continuity, Elseworlds or minor. Being unrelated to ${quoted} never makes a title optional or skip.
+`
+    : '';
   // How the request was read belongs to the chat reply, not to any one node:
   // without a field of its own the model writes it into a node's "why".
   const noteField = refinementPrompt
@@ -470,14 +553,16 @@ Return ONLY a JSON object — no markdown, no preamble, no trailing text.
 
 Structure:
 {
-${noteField}  "relatedNodes": [
+${noteField}${newSeedField}  "relatedNodes": [
     {
       "title": "${collected ? 'Published title of the collected edition' : 'Story or arc title'}",
       "year": "YYYY or YYYY-YYYY",
       "issues": "e.g. Batman #404-407",
+      "writer": "Frank Miller",
       "why": "One sentence on why this matters.",
-      "category": "essential | optional | skip",
+      "category": "essential | recommended | optional | skip",
       "seeds": ["name of each seed this title features"],
+      "categoryWhy": "",
       "weight": 3,
       "tags": ["origin", "crossover", "sequel"]${editionFields}
     }
@@ -487,7 +572,8 @@ ${noteField}  "relatedNodes": [
       "sourceTitle": "exact title of one node",
       "targetTitle": "exact title of another node",
       "type": "leads-to | prerequisite | branches-from | crossover | prequel",
-      "label": "optional short label"
+      "label": "optional short label",
+      "why": ""
     }
   ]
 }
@@ -497,9 +583,12 @@ ${countRule}
 - weight: 1-5 (5 = most important).
 ${edgeRule}
 ${EDGE_DIRECTION_RULE}
-${formatRule}${noteRule}- Use real titles with accurate issue numbers from actual publications.
+${EDGE_WHY_RULE}
+${formatRule}${noteRule}${WRITER_RULE}
+- Use real titles with accurate issue numbers from actual publications.
 ${CATEGORY_RULE}
-${seeds.length ? '- "seeds" lists, by exact name, every seed above that the title features; a crossover lists each one.\n' : ''}- Edge types: leads-to (reading order), prerequisite (required background), branches-from (spin-off/side story), crossover (event tie-in), prequel (set before a story published earlier).
+${CATEGORY_WHY_RULE}
+${seeds.length ? '- "seeds" lists, by exact name, every seed above that the title features; a crossover lists each one.\n' : ''}${newSeedRule}- Edge types: leads-to (reading order), prerequisite (required background), branches-from (spin-off/side story), crossover (event tie-in), prequel (set before a story published earlier).
 ${PREQUEL_RULE}
 - Never use "Unknown" — always provide real values.`;
 }
@@ -515,12 +604,20 @@ function parseEdition(n) {
 function parseRelatedTitlesResponse(text, format = 'issues') {
   const parsed = parseJson(text);
 
+  const dropped = [
+    ...(parsed.relatedNodes || []).slice(10).map((n) => ({ kind: 'title', text: n?.title, reason: 'Past the limit of 10 titles per expansion' })),
+    ...(parsed.edges || []).slice(20).map((e) => ({ kind: 'connection', text: `${e?.sourceTitle} → ${e?.targetTitle}`, reason: 'Past the limit of 20 connections per expansion' })),
+  ];
+
   const nodes = (parsed.relatedNodes || []).slice(0, 10).map((n) => ({
     title: n.title || 'Untitled',
     year: n.year || '',
     issues: n.issues || '',
+    writer: typeof n.writer === 'string' ? n.writer.trim() : '',
     why: n.why || '',
     category: normalizeCategory(n.category ?? n.tier),
+    modelCategory: n.category ?? n.tier ?? null,
+    categoryWhy: n.categoryWhy || '',
     seeds: Array.isArray(n.seeds) ? n.seeds.map(String) : [],
     weight: Math.min(5, Math.max(1, Number(n.weight) || 3)),
     tags: Array.isArray(n.tags) ? n.tags : [],
@@ -532,6 +629,8 @@ function parseRelatedTitlesResponse(text, format = 'issues') {
     targetTitle: e.targetTitle || '',
     type: EDGE_TYPES.includes(e.type) ? e.type : 'leads-to',
     label: e.label || '',
+    modelType: e.type ?? null,
+    why: e.why || '',
   }));
 
   if (nodes.length === 0) {
@@ -539,8 +638,16 @@ function parseRelatedTitlesResponse(text, format = 'issues') {
   }
 
   const note = typeof parsed.note === 'string' ? parsed.note.trim() : '';
+  const raw = parsed.newSeed;
+  const newSeed = typeof raw?.name === 'string' && raw.name.trim()
+    ? {
+      name: raw.name.trim(),
+      type: normalizeSeedType(raw.type),
+      ...(Array.isArray(raw.members) && raw.members.length > 0 ? { members: raw.members.map(String) } : {}),
+    }
+    : null;
 
-  return { relatedNodes: nodes, edges, note };
+  return { relatedNodes: nodes, edges, note, newSeed, dropped };
 }
 
 async function lookupTitleContext(title) {
@@ -626,7 +733,11 @@ export async function fetchRelatedTitles(titleOrTitles, existingTitles = [], ref
     buildRelatedTitlesPrompt(titles, cvContexts, existingTitles, refinementPrompt, requestContext, format, seeds),
     4000,
   );
-  return parseRelatedTitlesResponse(text, format);
+  const parsed = parseRelatedTitlesResponse(text, format);
+  return {
+    ...parsed,
+    request: { kind: 'expansion', query: refinementPrompt, titles, format, rules: [CATEGORY_RULE, DISAMBIGUATION_RULES.trim()] },
+  };
 }
 
 async function lookupSeedContext(seed) {
@@ -638,17 +749,17 @@ async function lookupSeedContext(seed) {
   }
 }
 
-// Results for a resolved request: seeds and mode come from resolveIntent.
-export async function fetchPath({ query, seeds, mode = 'full' }) {
+// Results for a resolved request: seeds, mode and format come from resolveIntent.
+export async function fetchPath({ query, seeds, mode = 'full', format = 'issues' }) {
   const cvDatas = (await Promise.all(seeds.slice(0, 3).map(lookupSeedContext))).filter(Boolean);
-  const prompt = buildPrompt(query, cvDatas, mode, seeds);
+  const prompt = buildPrompt(query, cvDatas, mode, seeds, format);
   try {
-    return parseResponse(await callLLM(prompt, 5500), mode, seeds);
+    return parseResponse(await callLLM(prompt, 6500), mode, seeds, query, format);
   } catch (err) {
     // The model occasionally returns malformed JSON for this long response; one retry.
     if (!(err instanceof SyntaxError) && err.message !== 'Response was not valid JSON') throw err;
     console.warn('Unparseable path response, retrying once:', err.message);
-    return parseResponse(await callLLM(prompt, 5500), mode, seeds);
+    return parseResponse(await callLLM(prompt, 6500), mode, seeds, query, format);
   }
 }
 
@@ -660,7 +771,12 @@ const MODE_OPTIONS = [
   { id: 'deep-dive', label: 'Deep dive', hint: 'The more obscure good stuff' },
 ];
 
-const MAX_QUESTIONS = 3;
+const FORMAT_OPTIONS = [
+  { id: 'issues', label: 'Single issues', hint: 'Story arcs by issue number' },
+  { id: 'collected', label: 'Collected editions', hint: 'Trades, hardcovers, omnibuses' },
+];
+
+const MAX_QUESTIONS = 4;
 
 function buildIntentPrompt(prompt, answers) {
   const answered = answers.length
@@ -670,7 +786,7 @@ function buildIntentPrompt(prompt, answers) {
     ? '\nYou have asked enough questions. Return "ready" now with your best interpretation.\n'
     : '';
 
-  return `You are ComicPath's request resolver. A reader typed a free-text request for comic reading recommendations. Work out (a) the seeds — what they want to read about — and (b) the mode. Ask ONE clarifying question only when something is genuinely unclear.
+  return `You are ComicPath's request resolver. A reader typed a free-text request for comic reading recommendations. Work out (a) the seeds — what they want to read about, (b) the mode and (c) the format. Ask ONE clarifying question only when something is genuinely unclear.
 
 Reader's request: "${prompt}"
 ${answered}${stop}
@@ -685,17 +801,31 @@ MODE:
 - Infer the mode from wording like "new to", "start", "from the beginning" (full), "catch me up", "getting back into", "latest" (catch-up), "obscure", "deep cuts", "hidden gems" (deep-dive).
 - If nothing in the request or clarifications indicates the mode, ask (kind "mode").
 
-Ask about the entity first, then seed structure, then mode. Never ask about something already answered.
+FORMAT:
+- issues = single issues, story arcs by issue number; collected = collected editions (trade paperbacks, hardcovers, omnibuses, compendiums, graphic novels).
+- Infer the format only from wording that names it, like "single issues", "floppies", "issue by issue" (issues) or "trades", "TPBs", "omnibus", "hardcovers", "collected editions", "graphic novels" (collected). Plain "issues" ("the issues where Robin dies") and "vol." do not name a format.
+- If nothing in the request or clarifications indicates the format, ask (kind "format").
+
+Ask about the entity first, then seed structure, then mode, then format. Never ask about something already answered.
 
 Return ONLY a JSON object — no markdown, no preamble. Either:
-{ "status": "clarify", "question": { "kind": "entity | seedStructure | mode", "text": "Which Sandman do you mean?", "options": [{ "id": "dream", "label": "Dream of the Endless", "hint": "Neil Gaiman's Vertigo series" }] } }
+{ "status": "clarify", "question": { "kind": "entity | seedStructure | mode | format", "text": "Which Sandman do you mean?", "options": [{ "id": "dream", "label": "Dream of the Endless", "hint": "Neil Gaiman's Vertigo series" }] } }
 or:
-{ "status": "ready", "mode": "full | catch-up | deep-dive", "seeds": [{ "name": "Batman", "type": "character | group | arc", "members": ["only for group seeds"] }] }`;
+{ "status": "ready", "mode": "full | catch-up | deep-dive", "format": "issues | collected", "seeds": [{ "name": "Batman", "type": "character | group | arc", "members": ["only for group seeds"] }] }`;
 }
 
-function parseIntent(text) {
+// The format the reader already gave: named in the prompt, or picked from the
+// format question's options.
+function knownFormat(prompt, answers) {
+  const answered = answers.find((a) => a.kind === 'format');
+  const picked = answered && FORMAT_OPTIONS.find((o) => o.label === answered.answer);
+  return picked?.id || detectFormat(prompt);
+}
+
+function parseIntent(text, prompt, answers) {
   const data = parseJson(text);
   const validMode = (m) => MODE_OPTIONS.some((o) => o.id === m);
+  const validFormat = (f) => FORMAT_OPTIONS.some((o) => o.id === f);
 
   if (data.status === 'ready') {
     const seeds = (Array.isArray(data.seeds) ? data.seeds : [])
@@ -713,13 +843,18 @@ function parseIntent(text) {
     if (!validMode(mode)) {
       return { status: 'clarify', question: { kind: 'mode', text: 'How do you want to read?', options: MODE_OPTIONS } };
     }
-    return { status: 'ready', mode, seeds };
+    // Likewise the format, unless the reader already gave it.
+    const format = validFormat(data.format) ? data.format : knownFormat(prompt, answers);
+    if (!format) {
+      return { status: 'clarify', question: { kind: 'format', text: 'Single issues or collected editions?', options: FORMAT_OPTIONS } };
+    }
+    return { status: 'ready', mode, format, seeds };
   }
 
   const q = data.question || {};
-  const kind = ['entity', 'seedStructure', 'mode'].includes(q.kind) ? q.kind : 'entity';
-  const options = kind === 'mode'
-    ? MODE_OPTIONS
+  const kind = ['entity', 'seedStructure', 'mode', 'format'].includes(q.kind) ? q.kind : 'entity';
+  const options = kind === 'mode' ? MODE_OPTIONS
+    : kind === 'format' ? FORMAT_OPTIONS
     : (Array.isArray(q.options) ? q.options : [])
       .filter((o) => o?.label)
       .slice(0, 4)
@@ -728,9 +863,9 @@ function parseIntent(text) {
   return { status: 'clarify', question: { kind, text: String(q.text), options } };
 }
 
-// One resolution step: either a clarifying question or the resolved seeds + mode.
-// answers: [{ question, answer }] from earlier steps of the same request.
+// One resolution step: either a clarifying question or the resolved seeds, mode and format.
+// answers: [{ question, answer, kind }] from earlier steps of the same request.
 export async function resolveIntent(prompt, answers = []) {
   const text = await callLLM(buildIntentPrompt(prompt, answers), 1500);
-  return parseIntent(text);
+  return parseIntent(text, prompt, answers);
 }

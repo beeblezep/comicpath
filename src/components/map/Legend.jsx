@@ -35,7 +35,7 @@ export function Legend({ showSkipped, onToggleSkipped, skippedCount }) {
       ))}
 
       <div className="legend-heading">Your path</div>
-      <span>− skips a title or removes it from the map; + adds an optional title to its path. Shift-click titles to pick them for the chat.</span>
+      <span>− skips a title or removes it from the map; + adds a recommended or optional title to its path. Shift-click titles to pick them for the chat.</span>
       <button type="button" className="legend-toggle" aria-pressed={showSkipped} onClick={onToggleSkipped}>
         {showSkipped ? 'Hide skipped titles' : `Show skipped titles${skippedCount ? ` (${skippedCount})` : ''}`}
       </button>

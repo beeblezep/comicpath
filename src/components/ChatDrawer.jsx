@@ -34,11 +34,42 @@ const SEARCH_STATUS = {
   loading: 'Building your reading path…',
 };
 
+// Frames a finished entry that kept a snapshot of the path: marks it when it's
+// the current path or the one being viewed, and offers View and Restore.
+function EntryFrame({ entry, versions, children }) {
+  const current = versions?.currentId === entry.id;
+  const viewing = versions?.previewId === entry.id;
+  const canRestore = versions && entry.snapshot && !current;
+  return (
+    <div style={{
+      background: 'var(--chat-panel)',
+      border: `1px solid ${viewing || current ? 'var(--chat-accent)' : 'var(--chat-border)'}`,
+      borderStyle: viewing ? 'dashed' : 'solid',
+    }}>
+      {children}
+      {(current || canRestore) && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '0 12px 10px', fontSize: 10 }}>
+          {current ? (
+            <span style={{ ...tagStyle, color: 'var(--chat-accent)', borderColor: 'var(--chat-accent)' }}>current</span>
+          ) : (
+            <>
+              <button onClick={() => versions.onView(entry.id)} style={{ ...linkButtonStyle, color: viewing ? 'var(--chat-accent)' : 'var(--chat-muted)' }}>
+                {viewing ? 'Viewing ◉' : 'View'}
+              </button>
+              <button onClick={() => versions.onRestore(entry.id)} style={linkButtonStyle}>Restore</button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // The search that started this path: the prompt, each clarifying question
 // with its answer, then the outcome.
 function SearchEntry({ entry, onRetry }) {
   return (
-    <div style={{ padding: '10px 12px', background: 'var(--chat-panel)', border: '1px solid var(--chat-border)' }}>
+    <div style={{ padding: '10px 12px' }}>
       <div style={{ fontSize: 12, lineHeight: 1.6, color: 'var(--chat-text)', marginBottom: 6, whiteSpace: 'pre-wrap' }}>
         {entry.prompt}
       </div>
@@ -86,8 +117,8 @@ function HistoryEntry({ entry, onReuse }) {
         display: 'block', width: '100%', textAlign: 'left',
         fontFamily: MONO,
         padding: '10px 12px',
-        background: 'var(--chat-panel)',
-        border: '1px solid var(--chat-border)',
+        background: 'none',
+        border: 'none',
         cursor: 'pointer',
       }}
     >
@@ -111,7 +142,7 @@ function HistoryEntry({ entry, onReuse }) {
 
 export function ChatDrawer({
   open, onToggle, nodes, selectedIds, onToggleSelect, onSetSelection, onClearSelection,
-  seedNodeIds, focusedNode, history, intro, search, busy, onSend,
+  seedNodeIds, focusedNode, history, versions, intro, search, busy, onSend,
   format, onSetFormat, formatQuestion, onAnswerFormat, onCancelFormat,
 }) {
   const [prompt, setPrompt] = useState('');
@@ -129,7 +160,8 @@ export function ChatDrawer({
     : seedNodes.map((n) => n.id);
 
   const trimmed = prompt.trim();
-  const canSend = !busy && !search && !formatQuestion && targetIds.length > 0 && (trimmed.length > 0 || selectedNodes.length > 0);
+  const previewing = !!versions?.previewId;
+  const canSend = !busy && !search && !formatQuestion && !previewing && targetIds.length > 0 && (trimmed.length > 0 || selectedNodes.length > 0);
 
   function send() {
     if (!canSend) return;
@@ -194,9 +226,13 @@ export function ChatDrawer({
               {intro}
             </p>
           )}
-          {history.map((entry) => (entry.kind === 'clarify'
-            ? <SearchEntry key={entry.id} entry={entry} onRetry={search?.status === 'error' ? search.onRetry : null} />
-            : <HistoryEntry key={entry.id} entry={entry} onReuse={reuse} />))}
+          {history.map((entry) => (
+            <EntryFrame key={entry.id} entry={entry} versions={versions}>
+              {entry.kind === 'clarify'
+                ? <SearchEntry entry={entry} onRetry={search?.status === 'error' ? search.onRetry : null} />
+                : <HistoryEntry entry={entry} onReuse={reuse} />}
+            </EntryFrame>
+          ))}
           {!search && !history.some((e) => e.kind !== 'clarify') && (
             <p style={{ fontSize: 12, lineHeight: 1.7, color: 'var(--chat-muted)', margin: 0 }}>
               Ask for more of the path here, e.g. “add the Robin stories” or “focus on crossover events”.
@@ -280,7 +316,7 @@ export function ChatDrawer({
           )}
         </div>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10, fontSize: 10, color: 'var(--chat-muted)' }}>
-          <span>shift-click nodes to select</span>
+          <span>{previewing ? 'restore or go back to current to expand' : 'shift-click nodes to select'}</span>
           {selectedNodes.length > 0 && (
             <button onClick={onClearSelection} style={linkButtonStyle}>Clear</button>
           )}

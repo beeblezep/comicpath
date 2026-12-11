@@ -1,12 +1,14 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import '../../styles/map.css';
 import { EDGE_LABELS, seedNodeIds, slugify } from '../../lib/model';
-import { CARD_H, computeMetroLayout, connectorPath, joinRoute, pathRoute } from '../../lib/metroLayout';
+import { CARD_H, computeMetroLayout, connectorPaths, joinRoute, pathRoute } from '../../lib/metroLayout';
 import {
   hiddenIds, isIn, keptCards, pathCards, pathChanged, readingRows, relations, summaryText, toggleKind,
 } from '../../lib/readingPaths';
 import { useMapState } from '../../hooks/useMapState';
 import { useCanvasZoom } from '../../hooks/useCanvasZoom';
+import { canvasSnapshot } from '../../lib/canvasSnapshot';
+import { debugFileName, saveFile } from '../../lib/saveFile';
 import { ChatDrawer } from '../ChatDrawer';
 import { TitleCard } from './TitleCard';
 import { SeedRegion } from './SeedRegion';
@@ -16,8 +18,12 @@ import { PathContinue, PathPill } from './PathPill';
 import { Legend } from './Legend';
 import { TitleDetails } from './TitleDetails';
 import { ReadingView } from './ReadingView';
+import { DebugView } from './DebugView';
 
 const MARKER_ID = 'metro-arrow';
+
+// The debug view is for building the app: on in dev, or with ?debug in the URL.
+const DEBUG_ENABLED = import.meta.env.DEV || new URLSearchParams(window.location.search).has('debug');
 
 // Connector labels are centred pills; two closer than this would overlap.
 const LABEL_W = 120;
@@ -27,13 +33,13 @@ const LABEL_H = 28;
 // read before it leads up to it, one read after directly follows it. Labels
 // are kept clear of each other: one that would sit on a label saying the same
 // thing is dropped, any other is nudged down until it is clear.
-function placeLabels(edges, pos, sel) {
+function placeLabels(edges, connectors, sel) {
   const placed = [];
   const hits = (x, y) => placed.find((p) => Math.abs(p.x - x) < LABEL_W && Math.abs(p.y - y) < LABEL_H);
-  for (const e of edges) {
+  for (const [i, e] of edges.entries()) {
     if (e.source !== sel && e.target !== sel) continue;
     const text = e.target === sel ? EDGE_LABELS.before : EDGE_LABELS.after;
-    const { mid } = connectorPath(pos, e.source, e.target);
+    const { mid } = connectors[i];
     let y = mid.y;
     let hit = hits(mid.x, y);
     if (hit?.text === text) continue;
@@ -45,6 +51,13 @@ function placeLabels(edges, pos, sel) {
   }
   return placed;
 }
+
+// Room taken by a region's name and by a path's pill, for routing connectors
+// around them (a pill's width is estimated from its text).
+const REGION_HEADER_H = 44;
+const PILL_H = 28;
+const PILL_PAD = 24;
+const PILL_CHAR_W = 7.4;
 
 function toggleLabel(node, kind, inPath, pathName) {
   const t = node.title;
@@ -66,20 +79,23 @@ function actionLabel(kind, isInPath, pathName) {
  */
 export function MetroMap({
   graph, readingList, alreadyRead, onClose, onExpand, onExpandMany, expandedIds, expandingIds,
-  history, format, onSetFormat, formatQuestion, onAnswerFormat, onCancelFormat, onNewPath,
+  history, versions, format, onSetFormat, formatQuestion, onAnswerFormat, onCancelFormat, onNewPath,
   title, intro, placeholder, search,
 }) {
   const map = useMapState(graph);
   const [chatOpen, setChatOpen] = useState(true);
+  const [debug, setDebug] = useState(null); // null, or { id } of the title to open on
+  const [snapshot, setSnapshot] = useState(null); // null, 'busy' or 'failed'
   const scrollRef = useRef(null);
+  const canvasRef = useRef(null);
   const zoom = useCanvasZoom(scrollRef);
   const paths = useMemo(() => graph.paths || [], [graph.paths]);
   const byId = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
 
-  const { collapsed, removed, showSkipped } = map;
+  const { collapsed, removed, adds, showSkipped } = map;
   const hidden = useMemo(
-    () => hiddenIds(graph, { collapsed, removed, showSkipped }),
-    [graph, collapsed, removed, showSkipped],
+    () => hiddenIds(graph, { collapsed, removed, adds, showSkipped }),
+    [graph, collapsed, removed, adds, showSkipped],
   );
   const visibleNodes = useMemo(() => graph.nodes.filter((n) => !hidden.has(n.id)), [graph.nodes, hidden]);
   const visibleEdges = useMemo(
@@ -133,7 +149,18 @@ export function MetroMap({
     if (kept.length === 0) return { path: p, route: null };
     const i = firstCounts.get(kept[0]) || 0;
     firstCounts.set(kept[0], i + 1);
-    return { path: p, route: pathRoute(layout.pos, kept, cardIds, i) };
+    const route = pathRoute(layout.pos, kept, cardIds, i);
+    // With several paths lit the steps count through them in turn, so a later
+    // one's line carries on from the last title already counted, through only
+    // its new titles. Its pill keeps its own lead-in.
+    const j = active.indexOf(p.id);
+    if (j <= 0) return { path: p, route, trace: joinRoute(route) };
+    const counted = [];
+    for (const k of active.slice(0, j)) for (const id of keptByPath[k]) if (!counted.includes(id)) counted.push(id);
+    const fresh = kept.filter((id) => !counted.includes(id));
+    if (counted.length === 0 || fresh.length === 0) return { path: p, route: { ...route, segments: route.segments.slice(0, 1) }, trace: null };
+    const onward = pathRoute(layout.pos, [counted.at(-1), ...fresh], cardIds).segments.slice(1);
+    return { path: p, route: { ...route, segments: [route.segments[0], ...onward] }, trace: joinRoute({ segments: onward }) };
   });
   const bandOpacity = (key) => (seg) => {
     if (active.length > 0) {
@@ -150,8 +177,28 @@ export function MetroMap({
     : null;
 
   const summary = summaryText({ active, paths, cardsByPath, byId, state, sel, edges: visibleEdges });
-  const labels = sel ? placeLabels(visibleEdges, layout.pos, sel) : [];
-  const skippedCount = graph.nodes.filter((n) => !n.anchor && (n.category === 'skip' || map.removed[n.id])).length;
+  // Routing is the slow part, so it waits for the cards or the kept titles to
+  // change. Connectors go around region headers and path pills, and keep off
+  // the path lines.
+  const keptKey = JSON.stringify(keptByPath);
+  const connectors = useMemo(() => {
+    const kept = JSON.parse(keptKey);
+    const bands = [];
+    const blocks = layout.regions.map((r) => ({ x: r.x, y: r.y, w: r.w, h: REGION_HEADER_H }));
+    const firsts = new Map();
+    for (const p of paths) {
+      if (kept[p.id].length === 0) continue;
+      const i = firsts.get(kept[p.id][0]) || 0;
+      firsts.set(kept[p.id][0], i + 1);
+      const { start, segments } = pathRoute(layout.pos, kept[p.id], cardIds, i);
+      bands.push(...segments);
+      const w = PILL_PAD + PILL_CHAR_W * `Start here · ${p.name}`.length;
+      blocks.push({ x: start.x - w / 2, y: start.y, w, h: PILL_H });
+    }
+    return connectorPaths(layout.pos, visibleEdges, bands, blocks);
+  }, [layout, visibleEdges, paths, cardIds, keptKey]);
+  const labels = sel ? placeLabels(visibleEdges, connectors, sel) : [];
+  const skippedCount = graph.nodes.filter((n) => !n.anchor && ((n.category === 'skip' && !map.adds[n.id]) || map.removed[n.id])).length;
 
   const handleSelect = useCallback((id, e) => {
     if (e?.shiftKey || e?.metaKey) map.toggleChat(id);
@@ -162,6 +209,19 @@ export function MetroMap({
     const anchor = graph.nodes.find((n) => n.isSeed && n.seedIds[0] === seed.id);
     if (anchor) onExpand(anchor.id);
   }, [graph.nodes, onExpand]);
+
+  const saveSnapshot = async () => {
+    setSnapshot(null);
+    try {
+      await saveFile(debugFileName(graph, 'canvas', 'png'), 'image/png', () => {
+        setSnapshot('busy');
+        return canvasSnapshot(canvasRef.current);
+      });
+      setSnapshot(null);
+    } catch {
+      setSnapshot('failed');
+    }
+  };
 
   // The format question is answered in the chat, so it has to be in view.
   useEffect(() => {
@@ -178,14 +238,15 @@ export function MetroMap({
       if (e.key !== 'Escape') return;
       const tag = e.target?.tagName;
       if (tag === 'TEXTAREA' || tag === 'INPUT') { e.target.blur(); return; }
-      if (map.rv) map.setRv(false);
+      if (debug) setDebug(null);
+      else if (map.rv) map.setRv(false);
       else if (map.info) map.setInfo(null);
       else if (map.sel || Object.values(map.pins).some(Boolean)) map.clearAll();
       else onClose();
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [map, onClose]);
+  }, [map, onClose, debug]);
 
   // Details drawer content.
   let details = null;
@@ -222,6 +283,14 @@ export function MetroMap({
               Reading view
             </button>
           )}
+          {DEBUG_ENABLED && graph.nodes.length > 0 && (
+            <button type="button" className="metro-btn" onClick={() => setDebug({ id: null })}>Debug</button>
+          )}
+          {DEBUG_ENABLED && graph.nodes.length > 0 && (
+            <button type="button" className="metro-btn" disabled={snapshot === 'busy'} onClick={saveSnapshot}>
+              {snapshot === 'busy' ? 'Saving image…' : snapshot === 'failed' ? 'Image failed' : 'Download image'}
+            </button>
+          )}
           {(sel || anyPinned) && (
             <button type="button" className="metro-btn is-quiet" onClick={map.clearAll}>Show all connections</button>
           )}
@@ -233,7 +302,7 @@ export function MetroMap({
       <div className="metro-body">
         <div className="metro-scroll" ref={scrollRef} onClick={map.clearAll}>
           <div style={{ width: layout.width * zoom, height: layout.height * zoom }}>
-          <div className="metro-canvas" style={{ width: layout.width, height: layout.height, transform: `scale(${zoom})` }}>
+          <div className="metro-canvas" ref={canvasRef} style={{ width: layout.width, height: layout.height, transform: `scale(${zoom})` }}>
             {graph.nodes.length === 0 && placeholder && <div className="metro-placeholder">{placeholder}</div>}
 
             {layout.regions.map((r) => (
@@ -251,15 +320,15 @@ export function MetroMap({
                   onClick={() => map.togglePin(path.id)}
                 />
               ))}
-              {routes.map(({ path, route }) => route && active.includes(path.id) && (
-                <PathTrace key={`${path.id}-${active.join('')}`} d={joinRoute(route)} delay={`${active.indexOf(path.id) * 900}ms`} />
+              {routes.map(({ path, route, trace }) => route && trace && active.includes(path.id) && (
+                <PathTrace key={`${path.id}-${active.join('')}`} d={trace} delay={`${active.indexOf(path.id) * 900}ms`} />
               ))}
             </svg>
 
             <svg className="metro-layer" width={layout.width} height={layout.height}>
               <ConnectorMarkers id={MARKER_ID} />
               {visibleEdges.map((e, i) => (
-                <Connector key={i} d={connectorPath(layout.pos, e.source, e.target).d} kind={e.kind} opacity={edgeOpacity(e.source, e.target)} markerId={MARKER_ID} />
+                <Connector key={i} d={connectors[i].d} kind={e.kind} opacity={edgeOpacity(e.source, e.target)} markerId={MARKER_ID} />
               ))}
             </svg>
 
@@ -271,7 +340,7 @@ export function MetroMap({
               const p = layout.pos.get(node.id);
               const onPath = paths.some((path) => cardsByPath[path.id].includes(node.id));
               const skipped = !!map.skip[node.id] && onPath;
-              const set = node.category === 'skip' || !!map.removed[node.id];
+              const set = (node.category === 'skip' && !map.adds[node.id]) || !!map.removed[node.id];
               const kind = toggleKind(node, paths);
               const inPath = isIn(node, paths, map);
               const pathName = paths.find((path) => path.nodeIds.includes(node.id))?.name;
@@ -354,6 +423,19 @@ export function MetroMap({
           onOpen={map.setInfo}
           onClose={() => map.setInfo(null)}
           onExpand={onExpand}
+          onDebug={DEBUG_ENABLED ? (id) => setDebug({ id }) : null}
+        />
+      )}
+
+      {debug && (
+        <DebugView
+          graph={graph}
+          state={map}
+          hidden={hidden}
+          initialId={debug.id}
+          chat={{ history: history || [], intro, question: search?.question || null, formatQuestion }}
+          snapshot={() => canvasSnapshot(canvasRef.current)}
+          onClose={() => setDebug(null)}
         />
       )}
 
@@ -383,6 +465,7 @@ export function MetroMap({
           seedNodeIds={seedNodeIds(graph)}
           focusedNode={infoNode}
           history={history || []}
+          versions={versions}
           intro={intro}
           search={search}
           format={format}

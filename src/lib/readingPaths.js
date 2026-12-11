@@ -4,11 +4,12 @@
    Pure functions; useMapState holds the state, map/* renders.
    ============================================================ */
 
-import { EDGE_LABELS, categoryMeta, nodeSeeds } from './model.js';
+import { EDGE_LABELS, categoryMeta, isAddOn, nodeSeeds } from './model.js';
 
 // Titles not drawn on the map: synthetic seed anchors (the seed's region
 // stands for them), titles under a collapsed expansion, and — unless the
-// reader asked to see them — skip-category and removed titles.
+// reader asked to see them — skip-category titles they haven't added, and
+// removed titles.
 export function hiddenIds(graph, state) {
   const hidden = new Set();
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
@@ -22,13 +23,13 @@ export function hiddenIds(graph, state) {
   for (const n of graph.nodes) {
     if (n.anchor) hidden.add(n.id);
     else if (collapsedUnder(n)) hidden.add(n.id);
-    else if (!state.showSkipped && (n.category === 'skip' || state.removed[n.id])) hidden.add(n.id);
+    else if (!state.showSkipped && ((n.category === 'skip' && !state.adds[n.id]) || state.removed[n.id])) hidden.add(n.id);
   }
   return hidden;
 }
 
 // A path's titles as the reader currently has them: essential titles plus
-// optional ones they added, minus anything hidden. Skipped titles stay in
+// recommended and optional ones they added, minus anything hidden. Skipped titles stay in
 // the list (the line routes around them); `kept` drops them.
 export function pathCards(path, byId, state, hidden) {
   return path.nodeIds.filter((id) => {
@@ -42,16 +43,16 @@ export function keptCards(cards, state) {
 }
 
 export function pathChanged(path, byId, state) {
-  return path.nodeIds.some((id) => (byId.get(id)?.category === 'optional' ? state.adds[id] : state.skip[id]));
+  return path.nodeIds.some((id) => (isAddOn(byId.get(id)?.category) ? state.adds[id] : state.skip[id]));
 }
 
-// What + / − does to a title: optional titles on a path are added or taken
+// What + / − does to a title: recommended and optional titles on a path are added or taken
 // off it, other titles on a path are skipped or put back, and titles on no
 // path are removed from the map or restored.
 export function toggleKind(node, paths) {
   const onPath = paths.some((p) => p.nodeIds.includes(node.id));
   if (!onPath) return 'removed';
-  return node.category === 'optional' ? 'adds' : 'skip';
+  return isAddOn(node.category) ? 'adds' : 'skip';
 }
 
 export function isIn(node, paths, state) {
