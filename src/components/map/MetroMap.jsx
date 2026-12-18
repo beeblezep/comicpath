@@ -1,7 +1,7 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import '../../styles/map.css';
 import { EDGE_LABELS, seedNodeIds, slugify } from '../../lib/model';
-import { CARD_H, computeMetroLayout, connectorPaths, joinRoute, pathRoute } from '../../lib/metroLayout';
+import { CARD_H, computeMetroLayout, connectorPaths, joinRoute, pathRoute, trayLabelRect, trayTrunk } from '../../lib/metroLayout';
 import {
   hiddenIds, isIn, keptCards, pathCards, pathChanged, readingRows, relations, summaryText, toggleKind,
 } from '../../lib/readingPaths';
@@ -12,6 +12,7 @@ import { debugFileName, saveFile } from '../../lib/saveFile';
 import { ChatDrawer } from '../ChatDrawer';
 import { TitleCard } from './TitleCard';
 import { SeedRegion } from './SeedRegion';
+import { ExpansionTray } from './ExpansionTray';
 import { Connector, ConnectorLabel, ConnectorMarkers } from './Connector';
 import { PathBand, PathTrace } from './PathLine';
 import { PathContinue, PathPill } from './PathPill';
@@ -58,6 +59,9 @@ const REGION_HEADER_H = 44;
 const PILL_H = 28;
 const PILL_PAD = 24;
 const PILL_CHAR_W = 7.4;
+// The Reset button beside a changed path's pill, and the gap between them.
+const RESET_W = 72;
+const PILL_GAP = 6;
 
 function toggleLabel(node, kind, inPath, pathName) {
   const t = node.title;
@@ -85,6 +89,11 @@ export function MetroMap({
   const map = useMapState(graph);
   const [chatOpen, setChatOpen] = useState(true);
   const [debug, setDebug] = useState(null); // null, or { id } of the title to open on
+  // An expansion to highlight while its chat entry or a card's Show/Hide
+  // expanded is hovered: null, or { sourceIds, addedIds } as Sets.
+  const [hl, setHl] = useState(null);
+  // The expanded title whose tray or card is hovered, to light its tray.
+  const [hoverTray, setHoverTray] = useState(null);
   const [snapshot, setSnapshot] = useState(null); // null, 'busy' or 'failed'
   const scrollRef = useRef(null);
   const canvasRef = useRef(null);
@@ -111,8 +120,26 @@ export function MetroMap({
       ...p,
       nodeIds: p.nodeIds.filter((id) => !hidden.has(id) && byId.get(id)?.category === 'essential'),
     }));
-    return computeMetroLayout(visibleNodes, visibleEdges, mainLines, graph.seeds);
+    // Add-ons count too, so an expansion's titles sit in the order the path reads them.
+    const fullPaths = paths.map((p) => p.nodeIds);
+    return computeMetroLayout(visibleNodes, visibleEdges, mainLines, graph.seeds, { fullPaths });
   }, [visibleNodes, visibleEdges, paths, hidden, byId, graph.seeds]);
+
+  // A tray straight across from the title it was expanded from gets one
+  // connector to it, standing for those from that title to each title in it.
+  const trunks = useMemo(() => layout.families.map((f) => {
+    const t = trayTrunk(layout.pos, f);
+    if (!t) return null;
+    const stands = (e) => (f.dir === 'under'
+      ? e.source === f.parentId && f.ids.includes(e.target)
+      : e.target === f.parentId && f.ids.includes(e.source));
+    const edges = visibleEdges.filter(stands);
+    return edges.length > 0 ? { f, ...t, edges, kind: edges.some((e) => e.kind === 'rec') ? 'rec' : 'enh' } : null;
+  }).filter(Boolean), [layout, visibleEdges]);
+  const drawnEdges = useMemo(() => {
+    const inTrunk = new Set(trunks.flatMap((t) => t.edges));
+    return visibleEdges.filter((e) => !inTrunk.has(e));
+  }, [visibleEdges, trunks]);
 
   const state = { skip: map.skip, adds: map.adds, removed: map.removed, pins: map.pins };
   const cardsByPath = Object.fromEntries(paths.map((p) => [p.id, pathCards(p, byId, map, hidden)]));
@@ -121,6 +148,9 @@ export function MetroMap({
   const sel = map.sel && !hidden.has(map.sel) ? map.sel : null;
   const infoNode = map.info && !hidden.has(map.info) ? byId.get(map.info) : null;
   const anyPinned = paths.some((p) => map.pins[p.id]);
+  const hlIds = hl && new Set([...hl.sourceIds, ...hl.addedIds]);
+  // Each expanded title and the titles in its tray → that title, to light the tray on hover.
+  const trayOf = new Map(layout.families.flatMap((f) => [[f.parentId, f.parentId], ...f.ids.map((id) => [id, f.parentId])]));
 
   // What is lit: the active paths' titles, or the selection and its neighbours.
   const inActive = new Set(active.flatMap((k) => cardsByPath[k]));
@@ -137,6 +167,7 @@ export function MetroMap({
   }
 
   const edgeOpacity = (a, b) => {
+    if (hlIds) return hlIds.has(a) && hlIds.has(b) ? 1 : 0.12;
     if (active.length > 0) return inActive.has(a) && inActive.has(b) ? (map.skip[a] || map.skip[b] ? 0.45 : 1) : 0.12;
     if (sel) return a === sel || b === sel ? 1 : 0.12;
     return 1;
@@ -181,10 +212,15 @@ export function MetroMap({
   // change. Connectors go around region headers and path pills, and keep off
   // the path lines.
   const keptKey = JSON.stringify(keptByPath);
+  const resetKey = paths.filter((p) => pathChanged(p, byId, map)).map((p) => p.id).join('|');
   const connectors = useMemo(() => {
     const kept = JSON.parse(keptKey);
+    const withReset = new Set(resetKey.split('|'));
     const bands = [];
     const blocks = layout.regions.map((r) => ({ x: r.x, y: r.y, w: r.w, h: REGION_HEADER_H }));
+    for (const f of layout.families) blocks.push(trayLabelRect(f));
+    // Other connectors keep off the trunks as they do the path lines.
+    for (const t of trunks) bands.push({ u: null, v: null, d: t.d });
     const firsts = new Map();
     for (const p of paths) {
       if (kept[p.id].length === 0) continue;
@@ -192,18 +228,46 @@ export function MetroMap({
       firsts.set(kept[p.id][0], i + 1);
       const { start, segments } = pathRoute(layout.pos, kept[p.id], cardIds, i);
       bands.push(...segments);
-      const w = PILL_PAD + PILL_CHAR_W * `Start here · ${p.name}`.length;
+      // The pill and its Reset are centred together on start.x.
+      const w = PILL_PAD + PILL_CHAR_W * `Start here · ${p.name}`.length
+        + (withReset.has(p.id) ? PILL_GAP + RESET_W : 0);
       blocks.push({ x: start.x - w / 2, y: start.y, w, h: PILL_H });
     }
-    return connectorPaths(layout.pos, visibleEdges, bands, blocks);
-  }, [layout, visibleEdges, paths, cardIds, keptKey]);
-  const labels = sel ? placeLabels(visibleEdges, connectors, sel) : [];
+    return connectorPaths(layout.pos, drawnEdges, bands, blocks);
+  }, [layout, drawnEdges, trunks, paths, cardIds, keptKey, resetKey]);
+  // A trunk is labelled for the selected title at either end of it, as the
+  // connector from the expanded title to that one would be.
+  const trunkLabels = sel ? trunks.flatMap((t) => {
+    const e = t.edges.find((x) => x.source === sel || x.target === sel)
+      || (sel === t.f.parentId ? t.edges[0] : null);
+    return e ? [{ e, c: t }] : [];
+  }) : [];
+  const labels = sel
+    ? placeLabels([...drawnEdges, ...trunkLabels.map((l) => l.e)], [...connectors, ...trunkLabels.map((l) => l.c)], sel)
+    : [];
   const skippedCount = graph.nodes.filter((n) => !n.anchor && ((n.category === 'skip' && !map.adds[n.id]) || map.removed[n.id])).length;
 
   const handleSelect = useCallback((id, e) => {
     if (e?.shiftKey || e?.metaKey) map.toggleChat(id);
     else map.select(id);
   }, [map]);
+
+  // Older chat entries didn't record what they added; titles found from
+  // exactly the same selection stand in for them.
+  const hoverEntry = useCallback((entry) => {
+    if (!entry) { setHl(null); return; }
+    const from = new Set(entry.nodeIds);
+    const addedIds = entry.addedIds || graph.nodes
+      .filter((n) => n.fromIds?.length === from.size && n.fromIds.every((id) => from.has(id)))
+      .map((n) => n.id);
+    setHl({ sourceIds: from, addedIds: new Set(addedIds) });
+  }, [graph.nodes]);
+
+  const hoverExpanded = useCallback((id) => {
+    if (!id) { setHl(null); return; }
+    const addedIds = graph.nodes.filter((n) => n.fromIds?.includes(id)).map((n) => n.id);
+    setHl({ sourceIds: new Set([id]), addedIds: new Set(addedIds) });
+  }, [graph.nodes]);
 
   const handleExpandSeed = useCallback((seed) => {
     const anchor = graph.nodes.find((n) => n.isSeed && n.seedIds[0] === seed.id);
@@ -309,6 +373,23 @@ export function MetroMap({
               <SeedRegion key={r.key} region={r} dim={!!sel || active.length > 0} onExpandSeed={onExpand ? handleExpandSeed : null} />
             ))}
 
+            {layout.families.map((f) => {
+              const lit = hl ? hl.sourceIds.has(f.parentId) : sel === f.parentId || f.ids.includes(sel) || hoverTray === f.parentId;
+              const dim = !lit && (!!hlIds || !!sel || active.length > 0);
+              return (
+                <ExpansionTray
+                  key={f.parentId}
+                  tray={f}
+                  parentTitle={byId.get(f.parentId)?.title}
+                  lit={lit}
+                  dim={dim}
+                  onHover={(on) => setHoverTray(on ? f.parentId : null)}
+                  onHide={() => { hoverExpanded(null); map.toggleCollapsed(f.parentId); }}
+                  onHoverHide={hoverExpanded}
+                />
+              );
+            })}
+
             <svg className="metro-layer" width={layout.width} height={layout.height}>
               {routes.map(({ path, route }) => route && (
                 <PathBand
@@ -327,8 +408,17 @@ export function MetroMap({
 
             <svg className="metro-layer" width={layout.width} height={layout.height}>
               <ConnectorMarkers id={MARKER_ID} />
-              {visibleEdges.map((e, i) => (
+              {drawnEdges.map((e, i) => (
                 <Connector key={i} d={connectors[i].d} kind={e.kind} opacity={edgeOpacity(e.source, e.target)} markerId={MARKER_ID} />
+              ))}
+              {trunks.map((t) => (
+                <Connector
+                  key={`trunk-${t.f.parentId}`}
+                  d={t.d}
+                  kind={t.kind}
+                  opacity={Math.max(...t.edges.map((e) => edgeOpacity(e.source, e.target)))}
+                  markerId={MARKER_ID}
+                />
               ))}
             </svg>
 
@@ -345,10 +435,14 @@ export function MetroMap({
               const inPath = isIn(node, paths, map);
               const pathName = paths.find((path) => path.nodeIds.includes(node.id))?.name;
               const hasChildren = graph.nodes.some((n) => n.fromIds?.includes(node.id));
+              // With its titles in a tray, Hide is on the tray instead.
+              const tray = layout.families.some((f) => f.parentId === node.id);
               const expand = expandingIds?.has(node.id) ? 'expanding'
-                : expandedIds?.has(node.id) ? (hasChildren ? (map.collapsed[node.id] ? 'collapsed' : 'shown') : null)
+                : expandedIds?.has(node.id) ? (hasChildren ? (map.collapsed[node.id] ? 'collapsed' : tray ? null : 'shown') : null)
                 : 'expand';
-              const dim = active.length > 0 ? !inActive.has(node.id) : sel ? !linked.has(node.id) : false;
+              const highlight = hl?.sourceIds.has(node.id) ? 'source' : hl?.addedIds.has(node.id) ? 'added' : null;
+              const dim = hlIds ? !hlIds.has(node.id)
+                : active.length > 0 ? !inActive.has(node.id) : sel ? !linked.has(node.id) : false;
               return (
                 <TitleCard
                   key={node.id}
@@ -365,11 +459,14 @@ export function MetroMap({
                   inPath={inPath}
                   toggleLabel={toggleLabel(node, kind, inPath, pathName)}
                   expand={onExpand ? expand : null}
+                  highlight={highlight}
                   onSelect={handleSelect}
                   onToggle={map.toggleIn}
                   onInfo={(id) => map.setInfo(map.info === id ? null : id)}
                   onExpand={(id) => onExpand(id)}
                   onToggleCollapsed={map.toggleCollapsed}
+                  onHoverExpanded={hoverExpanded}
+                  onHover={trayOf.has(node.id) ? (on) => setHoverTray(on ? trayOf.get(node.id) : null) : null}
                 />
               );
             })}
@@ -432,6 +529,7 @@ export function MetroMap({
           graph={graph}
           state={map}
           hidden={hidden}
+          layout={layout}
           initialId={debug.id}
           chat={{ history: history || [], intro, question: search?.question || null, formatQuestion }}
           snapshot={() => canvasSnapshot(canvasRef.current)}
@@ -475,6 +573,7 @@ export function MetroMap({
           onCancelFormat={onCancelFormat}
           busy={!!expandingIds && expandingIds.size > 0}
           onSend={(ids, prompt) => onExpandMany(ids, prompt, 'chat')}
+          onHoverEntry={hoverEntry}
         />
       )}
     </div>

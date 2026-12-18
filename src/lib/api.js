@@ -8,6 +8,8 @@ import {
   GRAPH_VERSION, EDGE_TYPES, demotePrequels, edgeKind, linkPathSteps, linkSeeds, orientEdges, placePrequels, normalizeCategory, normalizeSeedType, normalizeTitle, resolveSeedIds, seedPaths,
 } from './model.js';
 import { collectedEditions, foldEditions } from './editions.js';
+import { verifyTitles } from './verifyTitles.js';
+import { cleanIsbn } from './books.js';
 
 const CLAUDE_URL = '/api/claude';
 const GROQ_URL = '/api/groq/openai/v1/chat/completions';
@@ -87,7 +89,7 @@ const WRITER_RULE = '- writer: the credited writer, or the main writers joined w
 const COLLECTED_INTRO ='The reader reads collected editions, so every title you suggest must be a collected edition.';
 
 const FORMAT_RULES = {
-  collected: `- Return collected editions, not individual stories: each title is ONE real published trade paperback, hardcover, omnibus, or compendium. "title" is the edition's published title, "issues" is the full range it collects, "edition" is its format, and "collects" lists each run of issues inside it with the story it belongs to.
+  collected: `- Return collected editions, not individual stories: each title is ONE real published trade paperback, hardcover, omnibus, or compendium. "title" is the edition's published title, "issues" is the full range it collects, "edition" is its format, "isbn" is its ISBN-13 (leave it empty rather than guess), and "collects" lists each run of issues inside it with the story it belongs to.
 - One edition per story: pick the most widely available English-language edition, and never return two editions that collect the same issues.
 - Never return an edition together with smaller editions whose issues it contains (an omnibus and the volumes inside it, or a collection and the two volumes it combines): return whichever one fits the path.
 `,
@@ -160,7 +162,7 @@ function buildPrompt(query, cvDatas, mode = 'full', seeds = [], format = 'issues
     ? `\nThe request has been resolved to these seeds. Use exactly these in "seeds" (same names, types and members):\n${seeds.map((s) => `- ${s.name} (${s.type}${s.members?.length ? `: ${s.members.join(', ')}` : ''})`).join('\n')}\n`
     : '';
   const formatFields = collected
-    ? '"edition": "Trade Paperback | Hardcover | Omnibus | Compendium", "collects": [{ "issues": "Batman #404-407", "story": "Year One" }]'
+    ? '"edition": "Trade Paperback | Hardcover | Omnibus | Compendium", "isbn": "9781401207526", "collects": [{ "issues": "Batman #404-407", "story": "Year One" }]'
     : '"format": "Single Issues"';
 
   return `You are ComicPath, an expert comic book guide for new and returning readers.
@@ -214,11 +216,20 @@ function parseJson(text) {
   }
 }
 
-function parseResponse(text, mode, seeds, query, format) {
+function parseResponse(text, seeds) {
   const data = parseJson(text);
   // Resolved seeds are authoritative; the model only echoes them.
   if (seeds?.length) data.seeds = seeds;
-  return validateResponse(data, mode, query, format);
+  return data;
+}
+
+// Drops the titles ComicVine shows the model made up, before the map is built.
+async function checkTitles(data) {
+  const { kept, dropped } = await verifyTitles(Array.isArray(data.nodes) ? data.nodes : [], {
+    publisher: data.character?.publisher || '',
+    seedNames: (data.seeds || []).map((s) => s?.name).filter(Boolean),
+  });
+  return { ...data, nodes: kept, unverified: dropped };
 }
 
 function validateResponse(data, mode, query, format) {
@@ -266,7 +277,7 @@ function normalizeNode(n, id, seeds, format) {
     why: n.why || '',
     category: normalizeCategory(n.category ?? n.tier),
     seedIds: resolveSeedIds(n.seeds, seeds),
-    trace: { request: 0, modelCategory: n.category ?? n.tier ?? null, categoryWhy: n.categoryWhy || '' },
+    trace: { request: 0, modelCategory: n.category ?? n.tier ?? null, categoryWhy: n.categoryWhy || '', ...(n.verify ? { verify: n.verify } : {}) },
     weight: Math.min(5, Math.max(1, Number(n.weight) || 3)),
     tags: Array.isArray(n.tags) ? n.tags : [],
     ...(n.format ? { format: n.format } : {}),
@@ -281,6 +292,7 @@ function normalizeNode(n, id, seeds, format) {
 function validateGraph(data, fallbackName, mode, query, format) {
   const seeds = normalizeSeeds(data.seeds, fallbackName);
   const dropped = [
+    ...(data.unverified || []),
     ...(data.nodes || []).slice(20).map((n) => ({ kind: 'title', text: n?.title, reason: 'Past the limit of 20 titles' })),
     ...(data.edges || []).slice(40).map((e) => ({ kind: 'connection', text: `${e?.sourceTitle} → ${e?.targetTitle}`, reason: 'Past the limit of 40 connections' })),
   ];
@@ -513,6 +525,7 @@ ${collected
   const editionFields = collected
     ? `,
       "edition": "Trade Paperback | Hardcover | Omnibus | Compendium",
+      "isbn": "9781401207526",
       "collects": [{ "issues": "Batman #404-407", "story": "Year One" }]`
     : '';
   const countRule = refinementPrompt
@@ -598,7 +611,8 @@ function parseEdition(n) {
     .map((c) => ({ issues: String(c?.issues || ''), story: String(c?.story || '') }))
     .filter((c) => c.issues || c.story);
   const edition = typeof n.edition === 'string' && n.edition.trim() ? n.edition.trim() : 'Collected edition';
-  return { edition, collects };
+  const isbn = cleanIsbn(n.isbn);
+  return { edition, collects, ...(isbn ? { isbn } : {}) };
 }
 
 function parseRelatedTitlesResponse(text, format = 'issues') {
@@ -734,8 +748,18 @@ export async function fetchRelatedTitles(titleOrTitles, existingTitles = [], ref
     4000,
   );
   const parsed = parseRelatedTitlesResponse(text, format);
+  const { kept, dropped } = await verifyTitles(parsed.relatedNodes, {
+    seedNames: [...seeds.map((s) => s.name), ...(parsed.newSeed ? [parsed.newSeed.name] : [])],
+    keepEssential: false,
+  });
+  const leftOut = dropped.length > 0
+    ? `I couldn't confirm ${dropped.map((d) => `"${d.text}"`).join(', ')} ${dropped.length === 1 ? 'was' : 'were'} ever published, so I left ${dropped.length === 1 ? 'it' : 'them'} out.`
+    : '';
   return {
     ...parsed,
+    relatedNodes: kept,
+    dropped: [...dropped, ...parsed.dropped],
+    note: [parsed.note, leftOut].filter(Boolean).join(' '),
     request: { kind: 'expansion', query: refinementPrompt, titles, format, rules: [CATEGORY_RULE, DISAMBIGUATION_RULES.trim()] },
   };
 }
@@ -753,14 +777,16 @@ async function lookupSeedContext(seed) {
 export async function fetchPath({ query, seeds, mode = 'full', format = 'issues' }) {
   const cvDatas = (await Promise.all(seeds.slice(0, 3).map(lookupSeedContext))).filter(Boolean);
   const prompt = buildPrompt(query, cvDatas, mode, seeds, format);
+  let data;
   try {
-    return parseResponse(await callLLM(prompt, 6500), mode, seeds, query, format);
+    data = parseResponse(await callLLM(prompt, 6500), seeds);
   } catch (err) {
     // The model occasionally returns malformed JSON for this long response; one retry.
     if (!(err instanceof SyntaxError) && err.message !== 'Response was not valid JSON') throw err;
     console.warn('Unparseable path response, retrying once:', err.message);
-    return parseResponse(await callLLM(prompt, 6500), mode, seeds, query, format);
+    data = parseResponse(await callLLM(prompt, 6500), seeds);
   }
+  return validateResponse(await checkTitles(data), mode, query, format);
 }
 
 /* ── Intent resolution ───────────────────────────────────── */

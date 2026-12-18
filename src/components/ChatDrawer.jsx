@@ -36,12 +36,19 @@ const SEARCH_STATUS = {
 
 // Frames a finished entry that kept a snapshot of the path: marks it when it's
 // the current path or the one being viewed, and offers View and Restore.
-function EntryFrame({ entry, versions, children }) {
+// Hovering a finished expansion highlights it on the canvas.
+function EntryFrame({ entry, versions, onHover, children }) {
   const current = versions?.currentId === entry.id;
   const viewing = versions?.previewId === entry.id;
   const canRestore = versions && entry.snapshot && !current;
+  const hoverable = onHover && entry.kind === 'expand' && entry.status === 'done';
   return (
-    <div style={{
+    <div
+      onMouseEnter={hoverable ? () => onHover(entry) : undefined}
+      onMouseLeave={hoverable ? () => onHover(null) : undefined}
+      onFocus={hoverable ? () => onHover(entry) : undefined}
+      onBlur={hoverable ? () => onHover(null) : undefined}
+      style={{
       background: 'var(--chat-panel)',
       border: `1px solid ${viewing || current ? 'var(--chat-accent)' : 'var(--chat-border)'}`,
       borderStyle: viewing ? 'dashed' : 'solid',
@@ -143,7 +150,7 @@ function HistoryEntry({ entry, onReuse }) {
 export function ChatDrawer({
   open, onToggle, nodes, selectedIds, onToggleSelect, onSetSelection, onClearSelection,
   seedNodeIds, focusedNode, history, versions, intro, search, busy, onSend,
-  format, onSetFormat, formatQuestion, onAnswerFormat, onCancelFormat,
+  format, onSetFormat, formatQuestion, onAnswerFormat, onCancelFormat, onHoverEntry,
 }) {
   const [prompt, setPrompt] = useState('');
   const listRef = useRef(null);
@@ -227,7 +234,7 @@ export function ChatDrawer({
             </p>
           )}
           {history.map((entry) => (
-            <EntryFrame key={entry.id} entry={entry} versions={versions}>
+            <EntryFrame key={entry.id} entry={entry} versions={versions} onHover={onHoverEntry}>
               {entry.kind === 'clarify'
                 ? <SearchEntry entry={entry} onRetry={search?.status === 'error' ? search.onRetry : null} />
                 : <HistoryEntry entry={entry} onReuse={reuse} />}

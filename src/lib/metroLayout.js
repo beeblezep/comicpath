@@ -8,7 +8,12 @@
      follow on below the first's.
    - Other titles sit in a row just under the title they link to,
      or just over it when they are read before it (e.g. a prequel),
-     never where the path turns down to its next row.
+     never where the path turns down to its next row. A title read
+     before the one it links to is never to its right, and one read
+     after is never to its left, so arrows don't point backwards.
+   - The titles an expansion added sit as one block by the title
+     that was expanded, in the order the path reads them, inside a
+     tray naming it; titles linked to nothing drawn go last.
    - Path lines join card centres and bend around any card in the
      way (e.g. a skipped title), as bypass() does in the reference.
    ============================================================ */
@@ -41,12 +46,38 @@ function groupRank(key) {
   return key[0] === 's' ? i * 2 : i * 2 + 1;
 }
 
+// Grid rows: band r holds path row r at level 0; rows under it have levels
+// 1, 2, … and rows over it -1, -2, …, so a band grows as deep as it needs.
+// A row's number sorts by band, then level.
+const LEVELS = 100;
+const rowOf = (band, level) => band * LEVELS + LEVELS / 2 + level;
+const bandOf = (row) => Math.floor(row / LEVELS);
+const levelOf = (row) => row - bandOf(row) * LEVELS - LEVELS / 2;
+// How wide an expansion's block of titles is before it wraps to another
+// row: 2 columns, or 3 once it has more titles than 3 rows of 2 hold.
+const familyCols = (n) => Math.min(n, n > 6 ? 3 : 2);
+// Room around a block's cards for its tray, and the tray's label under them.
+const TRAY_PAD = 14;
+export const TRAY_LABEL_H = 22;
+
 /**
- * nodes: the titles to draw; edges: connectors between them; paths: full
- * path lists (ids may include titles that aren't drawn).
- * Returns { pos: Map(id → {x, y}) top-left of each card, regions, width, height }.
+ * nodes: the titles to draw; edges: connectors between them; paths: the
+ * main lines (ids may include titles that aren't drawn). fullPaths: every
+ * path's ids including add-ons, in reading order: an expansion's titles read
+ * straight after (or before) the title expanded sit in a tray by it in that
+ * order, and any read elsewhere on the path sit by the titles read just
+ * before and after them.
+ * Returns { pos: Map(id → {x, y}) top-left of each card, regions, families,
+ * placements, width, height }. families: each expanded title whose added
+ * titles sit as a block by it, as { parentId, ids, dir, x, y, w, h } of the
+ * tray around them; dir is 'under' or 'over' the expanded title, and the
+ * tray's label is on the side away from it. placements: Map(id → why it sits
+ * where it does), for the debug report: { kind: 'line', step }, { kind:
+ * 'block', parentId, index, size, dir, moved }, { kind: 'between', parentId,
+ * prevId, nextId }, { kind: 'by', linkedId, beside, over, noRoomIn }, or
+ * { kind: 'loose', linked }.
  */
-export function computeMetroLayout(nodes, edges, paths, seeds) {
+export function computeMetroLayout(nodes, edges, paths, seeds, { fullPaths = [] } = {}) {
   const seedIndex = new Map((seeds || []).map((s, i) => [s.id, i]));
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const neighbours = new Map(nodes.map((n) => [n.id, []]));
@@ -58,6 +89,10 @@ export function computeMetroLayout(nodes, edges, paths, seeds) {
   const readFirst = new Set(nodes.map((n) => n.id).filter((id) => neighbours.get(id).length > 0
     && edges.every((e) => e.target !== id)));
   const pathLists = paths.map((p) => p.nodeIds.filter((id) => byId.has(id)));
+  const pathOrder = fullPaths.flat();
+  const pathRank = new Map();
+  pathOrder.forEach((id, i) => { if (!pathRank.has(id)) pathRank.set(id, i); });
+  const drawnLists = fullPaths.map((l) => l.filter((id) => byId.has(id)));
 
   const groups = new Map();
   const order = readingOrder(nodes.map((n) => n.id), nodes, edges, pathLists);
@@ -69,62 +104,223 @@ export function computeMetroLayout(nodes, edges, paths, seeds) {
 
   const pos = new Map();
   const regions = [];
+  const families = [];
+  const placements = new Map();
   let x0 = PAD;
   let height = 0;
 
   for (const key of [...groups.keys()].sort((a, b) => groupRank(a) - groupRank(b))) {
-    const inGroup = new Set(groups.get(key));
+    const ids = groups.get(key);
+    const inGroup = new Set(ids);
     const line = [...new Set(pathLists.flat().filter((id) => inGroup.has(id)))];
+    const onLine = new Set(line);
     const cols = Math.max(1, Math.min(PATH_COLS, line.length));
     const pathRows = Math.max(1, Math.ceil(line.length / cols));
-    // Grid rows: 3r is the row over path row r, 3r + 1 path row r, 3r + 2 the row under it.
-    const cell = new Map(); // `${col},${row}` → id
+    const cell = new Map(); // `${col},${row}` → id, or '' for a cell a block keeps empty
     const at = new Map(); // id → { col, row }
-    const place = (id, col, row) => {
+    const place = (id, col, row, why) => {
       cell.set(`${col},${row}`, id);
       at.set(id, { col, row });
+      placements.set(id, why);
     };
     const turnCol = (r) => (r % 2 === 0 ? cols - 1 : 0); // where path row r turns down
+    // The path runs down through every row between two path rows at the turn.
     const blocked = (col, row) => {
-      const r = Math.floor(row / 3);
-      if (row % 3 === 2) return r + 1 < pathRows && col === turnCol(r);
-      return row % 3 === 0 && r > 0 && col === turnCol(r - 1);
+      const band = bandOf(row);
+      const level = levelOf(row);
+      if (level > 0) return band + 1 < pathRows && col === turnCol(band);
+      return level < 0 && band > 0 && col === turnCol(band - 1);
     };
+    const free = (col, row) => !cell.has(`${col},${row}`) && !blocked(col, row);
     // The free cell in a row nearest a column, away from where the path turns.
-    const placeNear = (id, col, row) => {
+    // side -1 looks only at that column and left of it, +1 only right of it,
+    // so a connector never runs right to left against reading order; 0 either
+    // way. Columns left of 0 are fine: empty columns are dropped below.
+    const placeNear = (id, col, row, side, why) => {
       for (let d = 0; ; d++) {
         // Of two cells as near, the one inside the path's columns.
-        const pair = col - d >= 0 && col - d < cols ? [col - d, col + d] : [col + d, col - d];
-        for (const c of d === 0 ? [col] : pair) {
-          if (!cell.has(`${c},${row}`) && !blocked(c, row)) { place(id, c, row); return; }
+        let cands = d === 0 ? [col] : col - d >= 0 && col - d < cols ? [col - d, col + d] : [col + d, col - d];
+        if (side < 0) cands = d === 0 ? [col] : [col - d];
+        if (side > 0) cands = d === 0 ? [col] : [col + d];
+        for (const c of cands) {
+          if (free(c, row)) { place(id, c, row, why); return; }
         }
       }
     };
     // Next to the first placed title it links to: beside it if that title is
     // off the path, else in the row under it (or over it, for a lead-in).
-    const placeBy = (id, over) => {
-      const linked = neighbours.get(id).map((nid) => at.get(nid)).filter(Boolean)
-        .sort((a, b) => a.row - b.row || a.col - b.col)[0];
-      if (!linked) { placeNear(id, 0, 3 * (pathRows - 1) + 2); return; }
-      if (linked.row % 3 !== 1) { placeNear(id, linked.col + (over ? -1 : 1), linked.row); return; }
-      placeNear(id, linked.col, linked.row + (over ? -1 : 1));
+    // A title read before the one it links to never sits to its right, and
+    // one read after never sits to its left.
+    const placeBy = (id, over, noRoomIn = null) => {
+      const linkedId = neighbours.get(id).filter((nid) => at.has(nid))
+        .sort((a, b) => at.get(a).row - at.get(b).row || at.get(a).col - at.get(b).col)[0];
+      const linked = at.get(linkedId);
+      const before = over || edges.some((e) => e.source === id && e.target === linkedId);
+      const side = before ? -1 : 1;
+      const beside = levelOf(linked.row) !== 0;
+      const why = { kind: 'by', linkedId, beside, over, noRoomIn };
+      if (beside) { placeNear(id, linked.col + side, linked.row, side, why); return; }
+      placeNear(id, linked.col, linked.row + (over ? -1 : 1), side, why);
+    };
+
+    // An expansion's titles read straight after the title it expanded (or
+    // straight before it) hang off that title as one block by it, rather than
+    // each finding its own cell along a row. Those the path reads elsewhere,
+    // only loosely tied to it, sit by the titles read around them. Titles on
+    // the path line keep their place on it.
+    const expandedFrom = new Map();
+    for (const id of ids) {
+      if (onLine.has(id)) continue;
+      const parent = (byId.get(id).fromIds || []).find((pid) => pid !== id && inGroup.has(pid));
+      if (parent) expandedFrom.set(id, parent);
+    }
+    // Read next to the title expanded: nothing but that expansion's titles
+    // between them on a path. A title on no path has no order to keep.
+    const readNextTo = (id, pid) => {
+      const lists = drawnLists.filter((l) => l.includes(id));
+      if (lists.length === 0) return true;
+      return lists.some((l) => {
+        const [i, j] = [l.indexOf(id), l.indexOf(pid)];
+        if (j < 0) return false;
+        return l.slice(Math.min(i, j) + 1, Math.max(i, j)).every((x) => expandedFrom.get(x) === pid);
+      });
+    };
+    const parentOf = new Map();
+    const elsewhere = [];
+    for (const [id, pid] of expandedFrom) {
+      if (readNextTo(id, pid)) parentOf.set(id, pid);
+      else elsewhere.push(id);
+    }
+    const rank = (id) => pathRank.get(id) ?? pathOrder.length + ids.indexOf(id);
+    // A block sits under the title, or over it when every title in it is read
+    // before it; under or over an off-path title it keeps going away from
+    // the path. It starts in the title's column and runs in reading order,
+    // familyCols wide, at the nearest place it fits whole.
+    const placeFamily = (pid) => {
+      const kids = ids.filter((id) => parentOf.get(id) === pid && !at.has(id)).sort((a, b) => rank(a) - rank(b));
+      if (kids.length === 0) return;
+      const p = at.get(pid);
+      const before = kids.every((id) => edges.some((e) => e.source === id && e.target === pid));
+      const level = levelOf(p.row);
+      const vdir = level !== 0 ? Math.sign(level) : before ? -1 : 1;
+      const side = before ? -1 : 1;
+      // Read before: the last read goes nearest the title.
+      if (before) kids.reverse();
+      const w = familyCols(kids.length);
+      const h = Math.ceil(kids.length / w);
+      const cellsAt = (col0, row0) => Array.from({ length: w * h }, (_, i) => ({
+        col: col0 + side * (i % w), row: row0 + vdir * Math.floor(i / w),
+      }));
+      const fits = (cells) => cells.every(({ col, row }) => free(col, row)
+        && bandOf(row) === bandOf(p.row) && Math.sign(levelOf(row)) === vdir);
+      let cells = null;
+      let moved = false;
+      for (let t = 0; !cells && t < 60; t++) {
+        for (let dl = 0; dl <= t && !cells; dl++) {
+          const tried = cellsAt(p.col + side * (t - dl), p.row + vdir * (1 + dl));
+          if (fits(tried)) { cells = tried; moved = t > 0; }
+        }
+      }
+      const dir = vdir < 0 ? 'over' : 'under';
+      if (!cells) {
+        for (const id of kids) placeBy(id, before, pid);
+      } else {
+        kids.forEach((id, i) => place(id, cells[i].col, cells[i].row, {
+          kind: 'block', parentId: pid, index: before ? kids.length - 1 - i : i, size: kids.length, dir, moved,
+        }));
+        for (const c of cells.slice(kids.length)) cell.set(`${c.col},${c.row}`, '');
+        families.push({ parentId: pid, ids: kids, dir, cells, key });
+      }
+      for (const id of kids) placeFamily(id);
     };
 
     line.forEach((id, i) => {
       const r = Math.floor(i / cols);
-      place(id, r % 2 === 0 ? i % cols : cols - 1 - (i % cols), 3 * r + 1);
+      place(id, r % 2 === 0 ? i % cols : cols - 1 - (i % cols), rowOf(r, 0), { kind: 'line', step: i + 1 });
     });
+    for (const id of line) placeFamily(id);
 
     // A title read before everything it links to (e.g. a prequel) sits over
-    // them once the rest are placed.
-    const leadsIn = [];
-    for (const id of groups.get(key)) {
-      if (at.has(id)) continue;
-      if (readFirst.has(id) && neighbours.get(id).some((nid) => inGroup.has(nid))) leadsIn.push(id);
-      else placeBy(id, false);
-    }
+    // them once the rest are placed. Titles linked to nothing drawn go last,
+    // at the bottom of the region, so they don't take the cells by the
+    // titles others link to.
+    const linkedHere = (id) => neighbours.get(id).some((nid) => inGroup.has(nid));
+    const nextToPlaced = (id) => neighbours.get(id).some((nid) => at.has(nid));
+    const rest = ids.filter((id) => !at.has(id) && !parentOf.has(id) && !elsewhere.includes(id) && linkedHere(id));
+    const leadsIn = rest.filter((id) => readFirst.has(id));
+    // A title linked only to one placed after it waits for it.
+    const placeLinked = () => {
+      for (let progress = true; progress;) {
+        progress = false;
+        for (const id of rest) {
+          if (at.has(id) || readFirst.has(id) || !nextToPlaced(id)) continue;
+          placeBy(id, false);
+          placeFamily(id);
+          progress = true;
+        }
+      }
+    };
+    placeLinked();
     // Latest first, so a chain of these runs leftwards in reading order.
-    for (const id of leadsIn.reverse()) placeBy(id, true);
+    for (const id of leadsIn.reverse()) {
+      if (!nextToPlaced(id)) continue;
+      placeBy(id, true);
+      placeFamily(id);
+    }
+
+    // An expansion's title the path reads elsewhere sits between the titles
+    // read just before and after it: in the row of whichever of them is off
+    // the line (the row under the earlier one if both are on it), as near
+    // the columns between them as is free, else a row further out.
+    const placeBetween = (id) => {
+      const list = drawnLists.find((l) => l.includes(id));
+      const i = list.indexOf(id);
+      const here = (x) => at.has(x) && inGroup.has(x);
+      const prevId = list.slice(0, i).reverse().find(here);
+      const nextId = list.slice(i + 1).find(here);
+      if (!prevId && !nextId) return;
+      const why = { kind: 'between', parentId: expandedFrom.get(id), prevId, nextId };
+      if (!prevId || !nextId) {
+        const n = at.get(prevId || nextId);
+        const side = prevId ? 1 : -1;
+        if (levelOf(n.row) !== 0) placeNear(id, n.col + side, n.row, side, why);
+        else placeNear(id, n.col, n.row + side, side, why);
+        return;
+      }
+      const a = at.get(prevId);
+      const b = at.get(nextId);
+      const [la, lb] = [levelOf(a.row), levelOf(b.row)];
+      const [baseRow, s] = la !== 0 ? [a.row, Math.sign(la)] : lb !== 0 ? [b.row, Math.sign(lb)] : [a.row + 1, 1];
+      const [cmin, cmax] = [Math.min(a.col, b.col), Math.max(a.col, b.col)];
+      const mid = (a.col + b.col) / 2;
+      // Between them, middle first, then the one nearer the earlier title.
+      const between = Array.from({ length: cmax - cmin + 1 }, (_, k) => cmin + k)
+        .sort((x, y) => Math.abs(x - mid) - Math.abs(y - mid) || Math.abs(x - a.col) - Math.abs(y - a.col));
+      // A row further out between them beats a column off to the side.
+      for (let t = 0; t < 60; t++) {
+        for (let dl = t; dl >= 0; dl--) {
+          const row = baseRow + s * dl;
+          if (bandOf(row) !== bandOf(baseRow) || Math.sign(levelOf(row)) !== s) continue;
+          const dc = t - dl;
+          for (const c of dc === 0 ? between : [cmax + dc, cmin - dc]) {
+            if (free(c, row)) { place(id, c, row, why); return; }
+          }
+        }
+      }
+    };
+    for (const id of [...elsewhere].sort((x, y) => rank(x) - rank(y))) {
+      placeBetween(id);
+      if (at.has(id)) placeFamily(id);
+    }
+    // Titles linked only to those can go now.
+    placeLinked();
+    const lastBand = pathRows - 1;
+    for (const id of ids) {
+      if (at.has(id)) continue;
+      const deepest = Math.max(1, ...[...at.values()].filter((p) => bandOf(p.row) === lastBand).map((p) => levelOf(p.row)));
+      placeNear(id, 0, rowOf(lastBand, deepest), 1, { kind: 'loose', linked: linkedHere(id) });
+      placeFamily(id);
+    }
 
     // Drop empty rows and columns.
     const usedCols = [...new Set([...at.values()].map((p) => p.col))].sort((a, b) => a - b);
@@ -133,8 +329,22 @@ export function computeMetroLayout(nodes, edges, paths, seeds) {
     const rowY = new Map(usedRows.map((r, i) => [r, i]));
 
     const inner = { x: x0 + PAD, y: TOP + PAD + LABEL_H };
-    for (const [id, p] of at) {
-      pos.set(id, { x: inner.x + colX.get(p.col) * COL_W, y: inner.y + rowY.get(p.row) * ROW_H });
+    const xy = ({ col, row }) => ({ x: inner.x + colX.get(col) * COL_W, y: inner.y + rowY.get(row) * ROW_H });
+    for (const [id, p] of at) pos.set(id, xy(p));
+    for (const f of families) {
+      if (f.key !== key) continue;
+      const pts = f.cells.map(xy);
+      const left = Math.min(...pts.map((p) => p.x));
+      const top = Math.min(...pts.map((p) => p.y));
+      const right = Math.max(...pts.map((p) => p.x)) + CARD_W;
+      const bottom = Math.max(...pts.map((p) => p.y)) + CARD_H;
+      const labelOver = f.dir === 'over' ? TRAY_LABEL_H : 0;
+      Object.assign(f, {
+        x: left - TRAY_PAD, y: top - TRAY_PAD - labelOver,
+        w: right - left + TRAY_PAD * 2, h: bottom - top + TRAY_PAD * 2 + TRAY_LABEL_H,
+      });
+      delete f.cells;
+      delete f.key;
     }
     const w = (usedCols.length - 1) * COL_W + CARD_W + PAD * 2;
     const h = (usedRows.length - 1) * ROW_H + CARD_H + PAD * 2 + LABEL_H;
@@ -144,7 +354,40 @@ export function computeMetroLayout(nodes, edges, paths, seeds) {
     height = Math.max(height, TOP + h);
   }
 
-  return { pos, regions, width: x0 - GROUP_GAP + PAD, height: height + 160 };
+  return { pos, regions, families, placements, width: x0 - GROUP_GAP + PAD, height: height + 160 };
+}
+
+// Where a tray's label sits: on the side away from the title it was expanded from.
+export function trayLabelRect(f) {
+  return { x: f.x, y: f.dir === 'over' ? f.y : f.y + f.h - TRAY_LABEL_H, w: f.w, h: TRAY_LABEL_H };
+}
+
+/**
+ * One connector from an expanded title to its tray, standing for those to
+ * each title in it: straight down to the tray's top (or up from its bottom
+ * to the title, for a tray over it). It runs a quarter of the card in from
+ * the middle, off the path line between card centres, towards the side the
+ * tray spreads to. null when the tray isn't straight across from the title
+ * or a card is in the way; each title then keeps its own connector.
+ */
+export function trayTrunk(pos, f) {
+  const p = pos.get(f.parentId);
+  if (!p) return null;
+  const under = f.dir === 'under';
+  const lo = Math.max(p.x + 12, f.x + TRAY_PAD);
+  const hi = Math.min(p.x + CARD_W - 12, f.x + f.w - TRAY_PAD);
+  if (lo > hi) return null;
+  const x = Math.min(hi, Math.max(lo, p.x + CARD_W / 2 + (under ? 1 : -1) * (CARD_W / 4)));
+  const [y0, y1] = under ? [p.y + CARD_H, f.y] : [f.y + f.h, p.y];
+  if (y1 - y0 < 2 * STUB) return null;
+  for (const [id, q] of pos) {
+    if (id === f.parentId || f.ids.includes(id)) continue;
+    if (x > q.x - CLEAR && x < q.x + CARD_W + CLEAR && q.y + CARD_H > y0 && q.y < y1) return null;
+  }
+  // Either way it runs downwards, from the title to the tray under it or
+  // from the tray over it to the title; arrivals stop short for the
+  // arrowhead, as port() does.
+  return { d: `M ${x} ${y0} L ${x} ${y1 - 6}`, mid: { x, y: (y0 + y1) / 2 } };
 }
 
 export function centre(pos, id) {
@@ -320,11 +563,14 @@ function bestRoute(a, b, rects, endRects, crowd, pair, blockRects) {
     (a.x + b.x + CARD_W) / 2,
     ...rects.flatMap((r) => [r.x0 + CLEAR - gapX, r.x1 - CLEAR + gapX]),
     a.x - gapX, a.x + CARD_W + gapX, b.x - gapX, b.x + CARD_W + gapX,
+    // Just clear of a pill or header, to squeeze past one in a gap.
+    ...blockRects.flatMap((r) => [r.x0 - 1, r.x1 + 1]),
   ], lo('x', COL_W), hi('x', COL_W, CARD_W));
   const gs = uniq([
     (a.y + b.y + CARD_H) / 2,
     ...rects.flatMap((r) => [r.y0 + CLEAR - gapY, r.y1 - CLEAR + gapY]),
     a.y - gapY, a.y + CARD_H + gapY, b.y - gapY, b.y + CARD_H + gapY,
+    ...blockRects.flatMap((r) => [r.y0 - 1, r.y1 + 1]),
   ], lo('y', ROW_H), hi('y', ROW_H, CARD_H));
 
   const obstacles = [...rects, ...blockRects];

@@ -10,57 +10,92 @@ function nextId(existingNodes) {
   return max + 1;
 }
 
-// A new title joins the reading path of a title it is
-// linked to — its own seed's path if it can: after that title if it follows
-// on, before it if it leads up to it. A side story (branches-from) goes at the
-// end, so it doesn't come between a story and its tie-ins. Titles linked to
-// nothing on a path stay off the paths.
-function placeOnPaths(paths, newNodes, edges) {
+// A new title joins the reading path of a title it is linked to — its own
+// seed's path if it can — in reading order: after every title on that path
+// it follows and before every one it leads up to, and between those by
+// publication year, so a story only loosely tied to the title expanded
+// (Batman R.I.P. from A Death in the Family) is read when it came out, not
+// straight after. Titles linked to nothing on a path stay off the paths.
+function placeOnPaths(paths, newNodes, edges, nodes) {
   const next = paths.map((p) => ({ ...p, nodeIds: [...p.nodeIds] }));
-  // Which title each new title was placed after, so later ones queue behind it.
-  const placedAfter = new Map();
+  const byId = new Map(nodes.map((n) => [n.id, n]));
   // A title linked only to another new title can join once that one has,
   // so go round until nothing more fits.
   let waiting = newNodes;
   while (waiting.length > 0) {
-    const left = waiting.filter((node) => !placeOne(next, node, edges, placedAfter));
+    const left = waiting.filter((node) => !placeOne(next, node, edges, byId));
     if (left.length === waiting.length) break;
     waiting = left;
   }
   return next;
 }
 
-function placeOne(paths, node, edges, placedAfter) {
+const yearOf = (node) => parseInt(node?.year, 10) || null;
+
+function placeOne(paths, node, edges, byId) {
   const own = (p) => (node.seedIds || []).includes(p.seedId);
   const ordered = [...paths.filter(own), ...paths.filter((p) => !own(p))];
-  const isSide = (e) => e.type === 'branches-from' && e.target === node.id;
-  // Reading-order links win over side-story links.
-  const links = edges
-    .filter((e) => e.source === node.id || e.target === node.id)
-    .sort((a, b) => isSide(a) - isSide(b));
+  const links = edges.filter((e) => e.source === node.id || e.target === node.id);
+  const other = (e) => (e.source === node.id ? e.target : e.source);
   for (const path of ordered) {
-    const e = links.find((l) => path.nodeIds.includes(l.source === node.id ? l.target : l.source));
-    if (!e) continue;
-    const after = e.target === node.id ? e.source : null;
-    const before = e.source === node.id ? e.target : null;
-    let side = after ? 'after' : 'before';
-    if (isSide(e)) {
-      side = 'end';
-      path.nodeIds.push(node.id);
-    } else if (after) {
-      // Step past titles already placed after this one, keeping the model's order.
-      let at = path.nodeIds.indexOf(after) + 1;
-      const run = new Set([after]);
-      while (at < path.nodeIds.length && run.has(placedAfter.get(path.nodeIds[at]))) run.add(path.nodeIds[at++]);
-      path.nodeIds.splice(at, 0, node.id);
-    } else {
-      path.nodeIds.splice(path.nodeIds.indexOf(before), 0, node.id);
+    const onPath = links.filter((e) => path.nodeIds.includes(other(e)));
+    if (onPath.length === 0) continue;
+    // The stretch of the path it has to sit in.
+    let lo = 0;
+    let hi = path.nodeIds.length;
+    let after = null;
+    let before = null;
+    for (const e of onPath) {
+      const i = path.nodeIds.indexOf(other(e));
+      if (e.target === node.id && i + 1 > lo) { lo = i + 1; after = other(e); }
+      if (e.source === node.id && i < hi) { hi = i; before = other(e); }
     }
-    if (after) placedAfter.set(node.id, after);
-    path.trace = { ...path.trace, placed: [...(path.trace?.placed || []), { id: node.id, by: after || before, side }] };
+    let at;
+    const year = yearOf(node);
+    if (lo > hi) {
+      // Its links disagree with the path's order: keep it after what it follows.
+      at = lo;
+    } else if (!year) {
+      at = after ? lo : hi;
+    } else {
+      // Before the first title in the stretch that came out later.
+      at = hi;
+      for (let i = lo; i < hi; i++) {
+        const y = yearOf(byId.get(path.nodeIds[i]));
+        if (y && y > year) { at = i; break; }
+      }
+    }
+    path.nodeIds.splice(at, 0, node.id);
+    path.trace = {
+      ...path.trace,
+      placed: [...(path.trace?.placed || []).filter((p) => p.id !== node.id), {
+        id: node.id, by: after || before, side: after ? 'after' : 'before', rule: 'reading-order', conflict: lo > hi,
+      }],
+    };
     return true;
   }
   return false;
+}
+
+/**
+ * Maps saved before expansions were placed in reading order have each
+ * expansion's titles straight after the title expanded. Takes those titles
+ * off the paths and places them again, in the order they were first placed.
+ * Graphs already placed this way come back unchanged.
+ */
+export function replaceExpansionTitles(graph) {
+  const stale = (graph.paths || []).flatMap((p) => (p.trace?.placed || []).filter((x) => x.rule !== 'reading-order').map((x) => x.id));
+  if (stale.length === 0) return graph;
+  const ids = [...new Set(stale)];
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const cleared = graph.paths.map((p) => ({
+    ...p,
+    nodeIds: p.nodeIds.filter((id) => !ids.includes(id)),
+    trace: p.trace && { ...p.trace, placed: (p.trace.placed || []).filter((x) => !ids.includes(x.id)) },
+  }));
+  const placed = placeOnPaths(cleared, ids.map((id) => byId.get(id)).filter(Boolean), graph.edges, graph.nodes);
+  const paths = placePrequels(placed, graph.edges);
+  return { ...graph, paths, edges: orientEdges(linkPathSteps(paths, graph.nodes, graph.edges), paths) };
 }
 
 // A seed for a request about someone the map has none for, or null: the model
@@ -157,8 +192,9 @@ export function mergeExpansion(existingGraph, sourceNodeIds, relatedNodes, relat
       tags: Array.isArray(rn.tags) ? rn.tags : [],
       // What was expanded to find this title, so the map can hide it again.
       fromIds: sourceNodes.map((s) => s.id),
-      trace: { request: requestIndex, modelCategory: rn.modelCategory ?? null, categoryWhy: rn.categoryWhy || '' },
+      trace: { request: requestIndex, modelCategory: rn.modelCategory ?? null, categoryWhy: rn.categoryWhy || '', ...(rn.verify ? { verify: rn.verify } : {}) },
       ...(rn.edition ? { edition: rn.edition, collects: rn.collects || [] } : {}),
+      ...(rn.isbn ? { isbn: rn.isbn } : {}),
     });
     newNodeIds.push(id);
   }
@@ -281,7 +317,7 @@ export function mergeExpansion(existingGraph, sourceNodeIds, relatedNodes, relat
   // a path of their own, and a crossover between them goes on both.
   const oldSeedIds = new Set(oldSeeds.map((s) => s.id));
   const joining = newNodes.filter((n) => !n.anchor && n.seedIds.some((sid) => oldSeedIds.has(sid)));
-  let paths = placeOnPaths(existingGraph.paths || [], joining, edges);
+  let paths = placeOnPaths(existingGraph.paths || [], joining, edges, nodes);
   const startedPath = startedSeed && newSeedPath(startedSeed, newNodes, nodes, edges, paths, requestIndex);
   if (startedPath) paths = [...paths, startedPath];
   paths = placePrequels(paths, edges);

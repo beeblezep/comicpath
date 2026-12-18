@@ -85,6 +85,21 @@ function TitlePane({ title, byId, onPick, onClose }) {
       </section>
 
       <section className="debug-section">
+        <h3>Published?</h3>
+        <div>{title.verify.summary}</div>
+        {title.verify.runs.map((r, i) => (
+          <div key={i} className="debug-card">
+            <div className="debug-card-head">
+              <strong>{r.text}</strong>
+              <span className="debug-muted">{r.source}</span>
+              <span className={`debug-tag${r.status === 'contradicted' ? ' is-warn' : r.status === 'unchecked' ? ' is-skip' : ''}`}>{r.status}</span>
+            </div>
+            {r.detail && <div className="debug-muted">{r.detail}</div>}
+          </div>
+        ))}
+      </section>
+
+      <section className="debug-section">
         <h3>Read before this ({title.before.length})</h3>
         {title.before.length === 0 && <div className="debug-muted">No connection puts anything before it.</div>}
         {title.before.map((e) => connection(e, e.source, 'After'))}
@@ -94,6 +109,11 @@ function TitlePane({ title, byId, onPick, onClose }) {
         <h3>Read after this ({title.after.length})</h3>
         {title.after.length === 0 && <div className="debug-muted">No connection puts anything after it.</div>}
         {title.after.map((e) => connection(e, e.target, 'Before'))}
+      </section>
+
+      <section className="debug-section">
+        <h3>Place on the map</h3>
+        <div>{title.placement}</div>
       </section>
 
       <section className="debug-section">
@@ -324,7 +344,7 @@ function ChatTab({ chat, byId, onPick }) {
  * Full-screen debug report for the current map: the whole canvas in tabs, and
  * one title's reasons in the side pane. initialId opens straight on a title.
  */
-export function DebugView({ graph, state, hidden, initialId, chat, snapshot, onClose }) {
+export function DebugView({ graph, state, hidden, layout, initialId, chat, snapshot, onClose }) {
   const [tab, setTab] = useState('titles');
   const [selected, setSelected] = useState(initialId);
   const [filter, setFilter] = useState('');
@@ -332,7 +352,7 @@ export function DebugView({ graph, state, hidden, initialId, chat, snapshot, onC
   const [saveFailed, setSaveFailed] = useState(false);
   const [saved, setSaved] = useState(null); // null, 'busy', 'failed', or the folder saved to
 
-  const report = useMemo(() => buildReport(graph, state, hidden), [graph, state, hidden]);
+  const report = useMemo(() => buildReport(graph, state, hidden, layout), [graph, state, hidden, layout]);
   const { byId } = report;
 
   const q = filter.trim().toLowerCase();

@@ -158,11 +158,11 @@ export async function searchComicVine(query) {
   };
 }
 
-export async function searchVolumes(query) {
+export async function searchVolumes(query, limit = 5) {
   const params = new URLSearchParams({
     query,
     resources: 'volume',
-    limit: '5',
+    limit: String(limit),
     field_list: 'id,name,deck,start_year,count_of_issues,publisher',
   });
   const json = await cvFetch(`/search/?${params}`);
@@ -205,6 +205,53 @@ export async function getVolumeIssues(volumeId, limit = 60) {
     name: i.name,
     coverDate: i.cover_date,
   }));
+}
+
+function toVolume(v) {
+  return {
+    id: v.id,
+    name: v.name,
+    deck: v.deck,
+    startYear: v.start_year,
+    issueCount: v.count_of_issues,
+    publisher: v.publisher?.name ?? null,
+  };
+}
+
+// Every volume whose name contains `name`, a page of 100 at a time. complete
+// says whether all of them came back: a common name ("Batman") has thousands.
+export async function listVolumesByName(name, maxPages = 4) {
+  const filterName = name.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').split(',')[0].trim();
+  const volumes = [];
+  let total = 0;
+  for (let page = 0; page < maxPages; page++) {
+    const params = new URLSearchParams({
+      filter: `name:${filterName}`,
+      field_list: 'id,name,start_year,count_of_issues,publisher',
+      limit: '100',
+      offset: String(page * 100),
+    });
+    const json = await cvFetch(`/volumes/?${params}`);
+    total = json.number_of_total_results || 0;
+    volumes.push(...(json.results || []).map(toVolume));
+    // Too many to list in maxPages: say so now rather than fetch pages that can't finish it.
+    if (volumes.length >= total || (json.results || []).length === 0 || total > maxPages * 100) break;
+  }
+  return { volumes, complete: volumes.length >= total };
+}
+
+// The year one issue of a volume came out, or null if the volume has no such
+// issue. Issue numbers are matched as ComicVine writes them ("1066", "1").
+export async function getIssueYear(volumeId, issueNumber) {
+  const params = new URLSearchParams({
+    filter: `volume:${volumeId},issue_number:${issueNumber}`,
+    field_list: 'cover_date,store_date',
+    limit: '1',
+  });
+  const json = await cvFetch(`/issues/?${params}`);
+  const issue = json.results?.[0];
+  if (!issue) return null;
+  return parseInt((issue.store_date || issue.cover_date || '').slice(0, 4), 10) || 0;
 }
 
 const TITLE_SIGNALS = [

@@ -68,7 +68,7 @@ export function PathView({ pathBuilder: pb, readingList, alreadyRead, onReset, h
       ids.forEach((id) => pb.markExpanded(id));
       const { expandedIds, format: pathFormat } = pbRef.current;
       history.update(entryId, {
-        status: 'done', added: newNodeIds.length, note,
+        status: 'done', added: newNodeIds.length, addedIds: newNodeIds, note,
         snapshot: snapshot(merged, new Set([...expandedIds, ...ids]), pathFormat || format),
       });
       history.setCurrentId(entryId);

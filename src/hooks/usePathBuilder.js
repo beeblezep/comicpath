@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react';
 import { GRAPH_VERSION, emptyGraph, graphTitle } from '../lib/model';
+import { replaceExpansionTitles } from '../lib/graphMerge';
 
 const STORAGE_KEY = 'comicpath_path_builder';
 
@@ -17,7 +18,8 @@ function load() {
       return null;
     }
     return {
-      graph: parsed.graph,
+      // Expansion titles saved straight after the title expanded go into reading order.
+      graph: replaceExpansionTitles(parsed.graph),
       expandedIds: new Set(parsed.expandedIds || []),
       format: FORMATS.has(parsed.format) ? parsed.format : null,
     };

@@ -90,6 +90,31 @@ export default defineConfig(({ mode }) => {
             'Authorization': `Bearer ${env.GROQ_API_KEY}`,
           },
         },
+        '/api/metron': {
+          target: 'https://metron.cloud/api',
+          changeOrigin: true,
+          rewrite: (path) => path.replace(/^\/api\/metron/, ''),
+          headers: {
+            'Authorization': `Bearer ${env.METRON_API_TOKEN || ''}`,
+            'User-Agent': 'ComicPath/1.0',
+          },
+        },
+        '/api/openlibrary': {
+          target: 'https://openlibrary.org',
+          changeOrigin: true,
+          rewrite: (path) => path.replace(/^\/api\/openlibrary/, ''),
+          headers: { 'User-Agent': 'ComicPath/1.0' },
+        },
+        '/api/googlebooks': {
+          target: 'https://www.googleapis.com/books/v1',
+          changeOrigin: true,
+          rewrite: (path) => {
+            const rewritten = path.replace(/^\/api\/googlebooks/, '');
+            if (!env.GOOGLE_BOOKS_API_KEY) return rewritten;
+            const sep = rewritten.includes('?') ? '&' : '?';
+            return `${rewritten}${sep}key=${env.GOOGLE_BOOKS_API_KEY}`;
+          },
+        },
         '/api/comicvine': {
           target: 'https://comicvine.gamespot.com/api',
           changeOrigin: true,

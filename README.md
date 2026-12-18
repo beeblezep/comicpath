@@ -16,6 +16,16 @@ fallback, and ComicVine), so keys stay server-side. For local development put
 `ANTHROPIC_API_KEY`, `GROQ_API_KEY` and `COMICVINE_API_KEY` in `.env`; the Vite
 dev server runs the same proxies.
 
+Titles the model returns are checked before they reach the map
+(`src/lib/verifyTitles.js`): collected editions on Open Library (no key needed)
+and Google Books, single-issue runs on Metron, with ComicVine as the fallback.
+Two optional keys spare ComicVine's hourly limit:
+
+- `GOOGLE_BOOKS_API_KEY`: a Google Cloud API key with the Books API enabled.
+  Without one, Google Books shares a public quota that is often used up.
+- `METRON_API_TOKEN`: an API token from your metron.cloud account page.
+  Without one, single issues are checked on ComicVine only.
+
 ## How a search works
 
 One free-text prompt ("catch me up on Absolute Power") is resolved into seeds

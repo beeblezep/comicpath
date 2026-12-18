@@ -2,7 +2,25 @@
   "buildCommand": "vite build",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/api/groq/:path(.*)", "destination": "/api/groq?__path=:path" },
-    { "source": "/api/comicvine/:path(.*)", "destination": "/api/comicvine?__path=:path" }
+    {
+      "source": "/api/groq/:path(.*)",
+      "destination": "/api/groq?__path=:path"
+    },
+    {
+      "source": "/api/comicvine/:path(.*)",
+      "destination": "/api/comicvine?__path=:path"
+    },
+    {
+      "source": "/api/metron/:path(.*)",
+      "destination": "/api/metron?__path=:path"
+    },
+    {
+      "source": "/api/openlibrary/:path(.*)",
+      "destination": "/api/openlibrary?__path=:path"
+    },
+    {
+      "source": "/api/googlebooks/:path(.*)",
+      "destination": "/api/googlebooks?__path=:path"
+    }
   ]
 }

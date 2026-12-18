@@ -19,6 +19,9 @@
   --map-path-soft: #F2B2AA;
   --map-path-tint: #FBE3E0;
   --map-focus: rgba(39, 71, 201, 0.35);
+  --map-hl: #E09A10;
+  --map-hl-soft: rgba(224, 154, 16, 0.45);
+  --map-hl-tint: #FFF5DD;
   --map-region-character: #E4E7E0;
   --map-region-group: #E0E6EA;
   --map-region-arc: #DDD9CE;
@@ -126,6 +129,30 @@
   font-size: 12px; color: var(--map-path-ink);
 }
 
+/* ── Expansion trays ─────────────────────────────────────── */
+/* Behind the titles one expansion added, labelled with the title it expanded. */
+.expansion-tray {
+  position: absolute;
+  border-radius: 14px;
+  border: 1px dashed var(--map-faint);
+  background: rgba(255, 255, 255, .38);
+  transition: opacity var(--map-ease), background-color var(--map-ease), border-color var(--map-ease);
+}
+.expansion-tray.is-lit { background: var(--map-hl-tint); border: 1px solid var(--map-hl); }
+.expansion-tray.is-dim { opacity: .35; }
+.expansion-tray-label {
+  position: absolute; left: 12px; right: 10px; bottom: 6px;
+  display: flex; align-items: center; gap: 8px;
+  font-size: 11px; line-height: 16px; color: var(--map-muted);
+}
+.expansion-tray.is-over .expansion-tray-label { bottom: auto; top: 6px; }
+.expansion-tray-from { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.expansion-tray-hide {
+  flex: none; margin-left: auto;
+  border: 0; background: transparent; padding: 0 2px;
+  font-size: 11px; color: var(--map-muted); text-decoration: underline;
+}
+
 /* ── Connectors ─────────────────────────────────────────── */
 .connector { fill: none; stroke: var(--map-ink); stroke-width: 1.5; transition: opacity var(--map-ease); }
 .connector.kind-enh { stroke-dasharray: 6 5; stroke: var(--map-muted); }
@@ -182,7 +209,7 @@
   text-align: left;
   background: var(--map-surface); color: var(--map-ink);
   border: 1px solid var(--map-ink); border-radius: 10px;
-  transition: opacity var(--map-ease), box-shadow var(--map-ease);
+  transition: opacity var(--map-ease), box-shadow var(--map-ease), background-color var(--map-ease);
 }
 .title-card.cat-optional { border-color: #6B7179; }
 .title-card.on-path { border: 2px solid var(--map-path); }
@@ -191,6 +218,10 @@
 .title-card.is-faded { opacity: .55; }
 .title-card.is-selected { box-shadow: 0 0 0 4px var(--map-focus); }
 .title-card.is-chat { outline: 2px dashed var(--map-ink); outline-offset: 3px; }
+/* Hovering a chat entry or a card's Show/Hide expanded: what was expanded
+   and what that expansion added. */
+.title-card.is-hl-source { outline: 2px solid var(--map-hl); outline-offset: 3px; }
+.title-card.is-hl-added { background: var(--map-hl-tint); box-shadow: 0 0 0 4px var(--map-hl-soft); }
 .title-card-main {
   border: 0; background: transparent; padding: 0; text-align: left; color: inherit;
   display: block; width: 100%;

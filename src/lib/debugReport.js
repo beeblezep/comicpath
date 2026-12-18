@@ -190,10 +190,25 @@ export function canvasState(node, state, hidden, byId) {
   return { shown: false, text: `Hidden: under a collapsed expansion${parent ? ` (${parent})` : ''}` };
 }
 
+// Where placeOnPaths put an expansion's title: after what it follows, before
+// what it leads up to, and between those by year.
+function readingOrderReason(path, id, placed, byId) {
+  const name = (x) => byId.get(x)?.title || x;
+  const node = byId.get(id);
+  if (placed.conflict) return `Its connections disagree with this path's order, so it goes after ${name(placed.by)}, the last title it follows.`;
+  const i = path.nodeIds.indexOf(id);
+  const prev = path.nodeIds[i - 1];
+  const next = path.nodeIds[i + 1];
+  const yr = (x) => (byId.get(x)?.year ? ` (${byId.get(x).year})` : '');
+  const spot = [prev && `after ${name(prev)}${yr(prev)}`, next && `before ${name(next)}${yr(next)}`].filter(Boolean).join(' and ');
+  return `It must come ${placed.side} ${name(placed.by)}; within that, by publication year${node?.year ? ` (${node.year})` : ''} it goes ${spot || 'here'}.`;
+}
+
 // How a title got onto a path it is on.
 function joinedReason(node, path, graph, byId) {
   const id = node.id;
   const placed = path.trace?.placed?.find((p) => p.id === id);
+  if (placed?.rule === 'reading-order') return `Added by an expansion, linked to ${byId.get(placed.by)?.title || placed.by}. ${readingOrderReason(path, id, placed, byId)}`;
   if (placed?.side === 'end') return `Added by an expansion: a side story of ${byId.get(placed.by)?.title || placed.by}, so it goes at the end of the path.`;
   if (placed) return `Added by an expansion: placed ${placed.side} ${byId.get(placed.by)?.title || placed.by}, the first title on this path it connects to.`;
   if (path.trace?.started !== undefined) return `An expansion started this path's seed ("${graph.trace?.requests?.[path.trace.started]?.query || 'no request text'}"), and every title of that seed is on it.`;
@@ -262,6 +277,7 @@ function stepReason(path, i, graph, byId) {
   const moved = path.trace?.moved?.find((m) => m.id === id);
   if (moved) return `Moved by placePrequels to just before ${name(moved.before)}: it is a prequel to it.`;
   const placed = path.trace?.placed?.find((p) => p.id === id);
+  if (placed?.rule === 'reading-order') return `Placed by an expansion. ${readingOrderReason(path, id, placed, byId)}`;
   if (placed?.side === 'end') return `Placed by an expansion at the end of the path: it branches from ${name(placed.by)}, so it doesn't come between that title and its tie-ins.`;
   if (placed) return `Placed by an expansion ${placed.side} ${name(placed.by)}, the first title on this path it connects to.`;
   if (path.trace?.loose?.includes(id)) return 'Nothing connects it to this path, so seedPaths put it at the end, by publication year.';
@@ -339,6 +355,7 @@ export function runChecks(graph, byId) {
     }
     if (n.trace && !n.trace.categoryWhy && !n.trace.synthetic) add('info', `${n.title}: the model gave no reason for its category.`, [n.id]);
     if (n.trace?.demotedBy?.length) add('info', `${n.title} was demoted from ${n.trace.demotedFrom || 'essential'} to optional as a prequel.`, [n.id]);
+    if (n.trace?.verify?.status === 'contradicted') add('warn', `${n.title} couldn't be found in any source, but was kept because ${n.isSeed ? 'it names a seed' : 'dropping it would leave no essential title'}.`, [n.id]);
     if (n.isSeed && n.trace && normalizeCategory(n.trace.modelCategory) !== 'essential') add('info', `${n.title} was forced to essential because it matches a seed; the model said ${n.trace.modelCategory}.`, [n.id]);
   }
 
@@ -367,9 +384,74 @@ export function runChecks(graph, byId) {
   return checks.sort((a, b) => rank[a.level] - rank[b.level]);
 }
 
+/* ── Place on the map ───────────────────────────────────── */
+
+const ORDINALS = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+const ordinal = (i) => ORDINALS[i] || `number ${i + 1}`;
+
+// Why a drawn title sits where it does, from the reason computeMetroLayout
+// recorded when it placed it.
+export function explainPlacement(node, layout, byId) {
+  const why = layout?.placements?.get(node.id);
+  const name = (id) => byId.get(id)?.title || id;
+  if (!layout) return 'Not recorded.';
+  if (!why) return 'Not drawn, so it has no place on the map.';
+  if (why.kind === 'line') {
+    return `On the path line, ${ordinal(why.step - 1)} of this region's essential titles. The line runs left to right, then back on the next row, three titles to a row.`;
+  }
+  if (why.kind === 'block') {
+    return `In the tray of titles expanded from ${name(why.parentId)}, ${ordinal(why.index)} of ${why.size} in the order the path reads them. The tray sits ${why.dir} ${name(why.parentId)}`
+      + (why.moved ? ', moved along because the cells next to it were taken.' : ', starting in its column.');
+  }
+  if (why.kind === 'between') {
+    const around = [why.prevId && `after ${name(why.prevId)}`, why.nextId && `before ${name(why.nextId)}`].filter(Boolean).join(' and ');
+    return `Expanded from ${name(why.parentId)}, but the path reads it ${around}, not straight after that title, so it sits by the titles read around it instead of in its tray.`;
+  }
+  if (why.kind === 'by') {
+    const spot = why.beside ? 'In the row of' : why.over ? 'In the row over' : 'In the row under';
+    return `${spot} ${name(why.linkedId)}, the first title already on the map that it connects to, in the nearest free cell (never on the side that would point an arrow backwards).`
+      + (why.over ? ' It is read before everything it connects to (a lead-in, such as a prequel).' : '')
+      + (why.noRoomIn ? ` It came from expanding ${name(why.noRoomIn)}, but no place near that title held the whole tray, so each of its titles was placed on its own.` : '');
+  }
+  if (why.kind === 'loose') {
+    return why.linked
+      ? 'None of the titles it connects to could place it, so it sits at the bottom of the region, after the rest.'
+      : 'Nothing drawn in this region connects to it, so it sits at the bottom of the region, after the rest.';
+  }
+  return 'Not recorded.';
+}
+
+/* ── ComicVine check ──────────────────────────────────────── */
+
+const VERIFY_SUMMARY = {
+  verified: 'Confirmed as published.',
+  contradicted: 'Not found: ComicVine lists every volume of this series name and none has these issues.',
+  unchecked: 'Not confirmed: no source could confirm or rule it out, so it was kept.',
+};
+
+const SOURCE_LABEL = { openlibrary: 'Open Library', googlebooks: 'Google Books', metron: 'Metron', comicvine: 'ComicVine' };
+
+// What verifyTitles found for each issue run the title says it holds.
+export function explainVerify(node) {
+  const v = node.trace?.verify;
+  if (node.anchor) return { status: 'none', summary: 'A seed anchor, not a title: nothing to check.', runs: [] };
+  if (!v) return { status: 'none', summary: 'Not recorded: this title was added before titles were checked.', runs: [] };
+  return {
+    status: v.status,
+    summary: v.reason ? `${VERIFY_SUMMARY[v.status]} ${v.reason}.` : VERIFY_SUMMARY[v.status],
+    // Earlier maps recorded only ComicVine runs, as `runs`.
+    runs: (v.checks || v.runs || []).map((r) => ({
+      text: r.text,
+      status: r.status,
+      source: SOURCE_LABEL[r.source || 'comicvine'] || r.source,
+      detail: r.match ? `Matches ${r.match}` : r.reason || '',
+    })),
+  };
+}
+
 /* ── The whole report ─────────────────────────────────────── */
 
-export function buildReport(graph, state, hidden) {
+export function buildReport(graph, state, hidden, layout = null) {
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   const edges = graph.edges.map((e) => explainEdge(e, graph, byId));
   const titles = graph.nodes.map((node) => ({
@@ -383,8 +465,10 @@ export function buildReport(graph, state, hidden) {
     categoryWhy: node.trace?.categoryWhy || '',
     categorySteps: explainCategory(node, graph),
     categoryRules: categoryRules(node, graph),
+    verify: explainVerify(node),
     request: requestOf(graph, node.trace),
     canvas: canvasState(node, state, hidden, byId),
+    placement: explainPlacement(node, layout, byId),
     membership: explainMembership(node, graph, state, hidden, byId),
     before: edges.filter((e) => e.target === node.id),
     after: edges.filter((e) => e.source === node.id),
